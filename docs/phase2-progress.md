@@ -1372,3 +1372,111 @@ both new.
 to report was that the diff was empty. Commit before requesting a review.
 
 1,530 tests, analyze clean.
+
+## 2026-11-27 — honest waiting on the map sheet, and a fresh-install crash
+
+Three merges to `development`, in order: `606add6` deleted the widget
+screenshot harness, `8d64c8f` put the waiting work on the screen that
+actually absorbs the wait, and `97322bf` fixed a crash found by running the
+real app.
+
+### The harness went first, and the reason is the lesson
+
+The screenshots sent earlier in the day were produced by a harness that
+mounted the forecast page on its own with stub repositories. They were a
+white page with text on it: no map, no navigation bar, no real theme, no
+real data path. Presenting them as evidence of how a change looks was
+wrong, and Jerson said so plainly. The harness is deleted.
+
+What replaced it is the real app on an iPhone 17 simulator, captured with
+`xcrun simctl io <udid> screenshot`. Two things are worth recording for
+whoever needs pixels next:
+
+- **Touch injection is dead on this machine.** Xcode ships no
+  `Simulator.app` and no `SimulatorKit.framework`, so `idb ui tap` and every
+  HID route fail. Screenshots and `launch`/`terminate`/`uninstall` still
+  work. Driving the app therefore needs a temporary `--dart-define` hook
+  compiled into a debug build, and any measurement taken that way must say
+  the tap was synthesised. ADR 0017's method line now does.
+- **An undismissed system alert survives app relaunches and blurs
+  everything behind it.** Three capture runs were wasted on what looked like
+  three separate failures and was one frozen screen; `xcrun simctl shutdown`
+  plus `boot` clears it. Two identical screenshots, down to the same blur,
+  is the tell.
+
+### The work was on the wrong screen
+
+The earlier honest-waiting change went onto the reach forecast page. Tapping
+a stream on the map opens `ReachDetailsBottomSheet`, which issues the same
+`geoglowsForecast` read; the repository caches it, so the forecast page is
+already warm by the time "View Forecast" is pressed. The sheet absorbs the
+whole wait. Jerson caught this; the code confirmed it.
+
+Three changes to the sheet, each mutation-checked:
+
+1. A GEOGLOWS reach shows `Stream <id>` immediately. It was a grey 120x18
+   rectangle for the whole load.
+2. The close button is never replaced by a spinner. It had been, for exactly
+   as long as the wait lasted.
+3. After three seconds the sheet explains the wait and counts the seconds.
+
+**US rivers deliberately differ, and this was wrong in the first version.**
+NWM carries a real river name, so showing the id first flashes a value that
+is replaced a moment later. ADR 0017 already recorded that exact claim as
+disproven for the forecast page, and the forecast page guards against the
+flash. The first version reintroduced it one tap away and shipped a test
+asserting it. The sheet now follows the same policy, keyed on a separate
+`_isLoadingName` flag — keyed on the flow it leaked the id as soon as a fast
+flow read finished, because the three reads complete in any order.
+
+### The independent review blocked it, correctly
+
+A fresh agent given the committed diff and not the reasoning returned DO NOT
+SHIP with five surviving mutations and a regression the change introduced.
+All are fixed in `b3dd1b4`. Worth repeating here:
+
+- **The regression.** The header spinner was gated on
+  `_isLoadingFlow && _riverName == null`, so a US reach whose name had
+  landed while its flow was outstanding had no spinner, no notice, no flow
+  tiles and no error card. It looked finished mid-fetch.
+- **The copy was wrong for the band that sees it.** "Usually takes 20 to 30
+  seconds" is the cold-container band alone (p50 22.47 s, n=45). The notice
+  fires at three seconds, so the warm band sees it too (p50 7.99 s, n=86;
+  8-17 s elsewhere in ADR 0017) and was told two to three times its real
+  wait. The one device sample behind the work, 11.5 s, is in that band. It
+  now reads "Most take 10 to 30 seconds".
+- **The sentence existed twice and only one copy was pinned.** It is one
+  constant now, referenced by both surfaces.
+- **The close button was proved to exist, not to work.** `onPressed: null`
+  survived every guard. A route-based test taps it and asserts dismissal.
+
+**Known-open, recorded rather than papered over:** no widget test here can
+prove the notice is painted. Wrapping it in `Opacity(opacity: 0)` is caught
+now, but text in the background colour would still pass, and the harness
+that could have caught that class is the one deleted this morning.
+
+### The crash only a device found
+
+Running the real app surfaced "Null check operator used on a null value" in
+`AuthProvider`, on the first launch after a clean install, with 1537 tests
+green. `.listen()` with an async callback does not serialise, so a settings
+load started for a signed-in user can still be awaiting when the stream
+delivers its stale cold-start null; that clears the current user and the
+next line asserts it is not null. The load now captures its uid once, which
+is also the correct behaviour — a load belongs to the user it began for.
+
+The second dereference, the FCM token refresh, sits behind a
+notifications-enabled check and a mutation restoring it survived three
+guards before a fourth test reached it.
+
+⏱ MEASURED 2026-11-27 · n=2 clean installs · `xcrun simctl uninstall` then
+`flutter run` on an iPhone 17 simulator, grepping the run log for "Null
+check operator" and "FIREBASE CRASHLYTICS": **0 and 0 on both launches**,
+both reaching the Dart VM service. Before the fix the equivalent first
+launch produced one of each. Two launches is a small sample for a race and
+is stated as such; what carries the weight is the test, which fails with
+the production message on the unfixed code.
+
+This is the fourth entry in this document where a device found what the
+suite could not. The suite is not the problem; believing it is sufficient
+is.
