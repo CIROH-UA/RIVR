@@ -566,3 +566,59 @@ Separate the instrument from the trigger. Keep the probe's single honest
 sample for the cadence record; let the refresh establish its own evidence
 for `mediumRange` and `longRange` at fetch time, where the retry it already
 has can work on it.
+
+## The map sheet is the screen that absorbs the wait (2026-11-27)
+
+The client-side work above was done on the reach forecast page. That was the
+wrong screen for the dominant journey, and this section records what the
+right one actually does, seen rather than reasoned.
+
+**The journey.** Tapping a stream on the map opens
+`ReachDetailsBottomSheet`, which issues the same
+`RiverDataKey(geoglows, <id>, geoglowsForecast)` read. The repository caches
+the answer, so by the time "View Forecast" is pressed the forecast page is
+warm and its waiting notice rarely fires. The sheet absorbs the whole wait.
+
+⏱ MEASURED 2026-11-27 · n=1 run, frames every ~2 s · the real app built from
+`lib/main.dart`, run on an iPhone 17 simulator in debug, captured with
+`xcrun simctl io <udid> screenshot`. River 220458900 (46.320754, 27.685128,
+near Barlad, Romania), chosen because the proxy had not been asked for it
+that day.
+
+| Frame, after the sheet opened | State |
+|---|---|
+| ~1.5 s | waiting: grey 120x18 placeholder, small spinner, "Large Stream" |
+| ~11.5 s | landed: name, 3.2 CFS Normal, "No flooding expected", category bar |
+
+So the wait on that river fell between 1.5 s and 11.5 s. The interval is
+wide because the sampling was 2 s and only two frames were read; it is
+consistent with section 3's warm-instance-unseen-river band of 9-17 s, and
+it is NOT the cold-container case, which section 1 puts at p50 22.47 s over
+n=45.
+
+**What the sheet shows while it waits**, read from
+`reach_details_bottom_sheet.dart` and confirmed in the screenshots:
+
+- the river name is replaced by a grey `Container` 120x18 with a
+  `CupertinoActivityIndicator(radius: 6)` beside it (lines 232-246);
+- **the close button is replaced by a `CupertinoActivityIndicator(radius: 8)`**
+  for the whole wait (lines 274-281). The `xmark_circle_fill` button that
+  calls `Navigator.pop` only exists in the `else` branch, so the one control
+  that dismisses the sheet is absent exactly while the user most wants it.
+  The sheet is still barrier-dismissible, so nobody is trapped, but nothing
+  on screen says so;
+- no text explains that a global river is being fetched live, and no elapsed
+  count is shown.
+
+**Still unverified:** how often a real user hits the cold-container case
+rather than the warm one. That depends on the proxy's idle scale-down and on
+how many people are tapping global rivers at the same time, and nothing in
+this repository measures it. The cheapest test is to leave the proxy idle
+for an hour and repeat the capture above.
+
+**Also observed, unrelated and unresolved:** the first launch on a clean
+install threw "Null check operator used on a null value" at
+`auth_provider.dart:243`, reported to Crashlytics. It did not recur on three
+later launches, all of which reused the account already on the simulator and
+so skipped the guest sign-in path. Mechanism unverified; the cheapest test is
+to uninstall and launch from clean twice, counting how many crash.
