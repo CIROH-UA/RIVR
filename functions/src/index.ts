@@ -13,6 +13,7 @@ import {
   runStoreWriteThrough,
 } from "./store-service.js";
 import {fetchForStore} from "./store-upstream.js";
+import {classifyEmptyRun} from "./store-run.js";
 import {sourceOfFavourite} from "./notification-service.js";
 
 
@@ -203,8 +204,11 @@ export const healthCheck = functions.https.onRequest(
       // and worse, because this is what someone queries to find out what the
       // system does.
       schedule: {
+        // The schedule moved to :05 on 2026-11-03 and this string kept
+        // announcing :20 — the exact failure the comment above warns about,
+        // repeated six lines below it. Audited 2026-11-09.
         alerts: "run-driven — evaluated whenever an upstream model publishes, " +
-          "at the end of storeRefreshHourly (:20) and storeGeoglowsDaily " +
+          "at the end of storeRefreshHourly (:05) and storeGeoglowsDaily " +
           "(11:30 UTC). No new run means no evaluation and no sends.",
         weeklyOutlook: "Fridays, 7:00 AM Mountain",
       },
@@ -407,25 +411,85 @@ export {probePublishCadence} from "./publish-cadence-probe.js";
  * Hourly refresh. Reads the Phase 0 probe, refreshes ONLY the products whose
  * upstream run advanced, and does nothing at all otherwise (guard 1).
  *
- * Runs at :20 past, deliberately after the probe's top-of-hour sample so it
- * decides on this hour's evidence rather than last hour's.
+ * Runs at :05, close behind the probe's top-of-hour sample, so it decides on
+ * this hour's evidence rather than last hour's AND acts while that evidence
+ * is still true.
+ *
+ * It was :20, which satisfied the first half and quietly broke the second.
+ * Caught in production 2026-11-03: the probe at 09:00:50 saw `medium_range`
+ * carrying a run, the fetch at 09:20 found the section gone, and all 25
+ * reaches failed. At 10:00:50 the same for `long_range` — `planned 35,
+ * written 0, failed 35`. NOAA serves those two sections for a window
+ * narrower than twenty minutes, so the run was reliably deciding on evidence
+ * that had expired before it acted. Both products had been unwritable for
+ * six weeks because of it.
+ *
+ * Five minutes rather than one: the probe writes its sample at :00-:01, and
+ * reading it before it lands would be the same bug with a smaller number.
  */
 export const storeRefreshHourly = functions
   .runWith({memory: "1GB", timeoutSeconds: 540})
-  .pubsub.schedule("20 * * * *")
+  .pubsub.schedule("5 * * * *")
   .timeZone("UTC")
   .onRun(async () => {
     const outcome = await runStoreRefresh({
       fetchProduct: fetchForStore,
     });
+    const written = outcome.report?.written ?? 0;
+    const failed = outcome.report?.failed ?? 0;
+
     logger.info("🗄️ storeRefreshHourly", {
       ran: outcome.ran,
       reason: outcome.reason,
-      written: outcome.report?.written ?? 0,
-      failed: outcome.report?.failed ?? 0,
+      written,
+      failed,
       lagging: outcome.report?.skippedLagging ?? 0,
       usage: outcome.usage,
     });
+
+    // A run that tried and wrote NOTHING is the leading indicator this system
+    // did not have.
+    //
+    // The store served a run 196 hours old for six weeks. The whole time it
+    // logged an hourly ERROR naming the expired documents, 611 of them, and
+    // reported 721 invocations with zero failures — because this exact case
+    // is caught, logged at INFO, and returns success. No built-in "function
+    // failed" alert can see that, and the expired-window ERROR is a LAGGING
+    // signal: by the time a window has passed its hold cap the data has
+    // already been stale for hours.
+    //
+    // This fires in the hour it happens. Audited 2026-11-09.
+    //
+    // Severity depends on WHY it wrote nothing, and that distinction is the
+    // difference between an alert worth reading and mail nobody opens.
+    //
+    // When every failure was upstream declining to serve — an empty section,
+    // or a product whose window the breaker had already found shut — the
+    // machinery did exactly what it is designed to do. ADR 0018 measures
+    // medium and long range at ~35% availability over 1,954 samples, so that
+    // happens several times a day. It was paging at ERROR, which is what the
+    // `store_wrote_nothing` log metric keys on, so the P3 alert fired on
+    // normal upstream weather and buried the case it exists to catch.
+    //
+    // Anything else, including a single unexplained failure among fifty
+    // declined ones, stays ERROR.
+    if (outcome.ran && written === 0 && failed > 0) {
+      const detail = {
+        planned: outcome.report?.planned ?? 0,
+        failed,
+        upstreamDeclined: outcome.report?.upstreamDeclined ?? 0,
+        reason: outcome.reason,
+        reachesToRetry: outcome.report?.reachesToRetry?.length ?? 0,
+      };
+      const verdict = outcome.report
+        ? classifyEmptyRun(outcome.report)
+        : "unexplained";
+      if (verdict === "upstream-declined") {
+        logger.warn("store run wrote nothing: upstream declined", detail);
+      } else {
+        logger.error("store run wrote nothing", detail);
+      }
+    }
 
     await evaluateAlertsAfterStoreRun("nwm run advanced", outcome);
   });
@@ -528,7 +592,8 @@ export const storeWriteThroughOnFavourite = functions
  *
  * 11:30 comes from a measurement this repo already held and an earlier pass of
  * mine did not look up: functions_geoglows/main.py records the daily run
- * publishing at 10:15-10:30 UTC, from S3 Last-Modified on two consecutive days,
+ * publishing at 09:39-10:09 UTC (measured 2026-11-09, n=5 consecutive days,
+ * S3 Last-Modified; the earlier 10:15-10:30 figure rested on n=2 and was wrong),
  * and the flood builder is scheduled at 11:00 because of it.
  *
  * **The schedule is not trusted on its own.** runGeoglowsRefresh probes ONE

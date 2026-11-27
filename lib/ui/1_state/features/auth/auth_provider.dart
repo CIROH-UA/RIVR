@@ -230,17 +230,33 @@ class AuthProvider with ChangeNotifier {
 
   /// Load user settings via use case
   Future<void> _loadUserSettings() async {
-    if (_currentUser == null) return;
+    // The uid is captured ONCE, and everything below uses the local.
+    //
+    // It used to re-read `_currentUser!` after the await, and that threw on
+    // a real device: "Null check operator used on a null value", on the
+    // first launch after a clean install, reported to Crashlytics
+    // (2026-11-27). `.listen()` with an async callback does not serialise,
+    // so the next auth event is delivered while this one is still awaiting
+    // — and on a cold start that next event is the stream's own initial
+    // signed-out value, arriving after the anonymous sign-in has already
+    // completed. It set the field to null and the line below asserted it
+    // was not.
+    //
+    // Capturing is also the CORRECT behaviour and not just a crash guard:
+    // this load belongs to the user it began for. Writing its result
+    // against whoever happens to be current when it returns is how a
+    // settings read lands on the wrong account.
+    final user = _currentUser;
+    if (user == null) return;
 
-    AppLogger.debug(
-        'AuthProvider', 'Loading user settings for: ${_currentUser!.uid}');
-    final result = await _syncSettingsUseCase(_currentUser!.uid);
+    AppLogger.debug('AuthProvider', 'Loading user settings for: ${user.uid}');
+    final result = await _syncSettingsUseCase(user.uid);
 
     if (result.isSuccess) {
       _currentUserSettings = result.data;
       AppLogger.info('AuthProvider', 'User settings loaded successfully');
       // ADR 0014 B3 — guestGcDaily's only signal. Fire-and-forget.
-      unawaited(_authRepository.touchLastActive(_currentUser!.uid));
+      unawaited(_authRepository.touchLastActive(user.uid));
 
       // Listeners are needed by ANY notification the user can receive, not
       // just flood alerts.
@@ -263,7 +279,7 @@ class AuthProvider with ChangeNotifier {
                 '${_currentUserSettings?.weeklyOutlookEnabled}), '
                 'setting up listeners');
         _fcmService.setupNotificationListeners();
-        await _fcmService.refreshTokenIfNeeded(_currentUser!.uid);
+        await _fcmService.refreshTokenIfNeeded(user.uid);
       }
     } else {
       AppLogger.error(

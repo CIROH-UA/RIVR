@@ -6,7 +6,137 @@ Deployment history for RIVR Cloud Functions. Update this file whenever you deplo
 
 | Date | Commit | Files Changed | Summary |
 |------|--------|---------------|---------|
+## 2026-11-03 20:56Z — `storeRefreshHourly` (ADR 0017 audit)
+
+Deployed `functions:default:storeRefreshHourly` as `jersondevs@gmail.com`.
+Verified after: Cloud Scheduler reads `5 * * * *` (was `20 * * * *`) and the
+function is ACTIVE at 2026-11-03T20:56:30Z.
+
+**Why.** The store had written nothing usable for `mediumRange` or
+`longRange` in six weeks. Two causes, both measured in production that day:
+the run decided on probe evidence from :00 and acted at :20, by which time
+NOAA had stopped serving the section (09:00 probe saw a run, 09:20 failed
+25/25; 10:00 saw one, 10:20 failed 35/35); and the section is a per-request
+lottery even inside its window (3 of 14 for one reach in five seconds, 0 of
+700 across all 35 reaches once shut).
+
+**What changed.** Schedule :20 → :05. `EMPTY_SECTION_ATTEMPTS = 6` retries
+that one failure only — HTTP errors are still never retried, and a test
+pins it. `WINDOW_PROBE_REACHES = 3` stops the fan-out paying for a shut
+window, resetting on any success.
+
+**Baseline immediately before the first :05 run, 20:57Z** — to be compared
+against, not taken on trust:
+
+| product | n | fresh | expired |
+|---|---|---|---|
+| currentFlow | 35 | 35 | 0 |
+| shortRange | 35 | 35 | 0 |
+| mediumRange | 34 | **0** | **34** |
+| longRange | 27 | 1 | **26** |
+
+**VERIFIED for `longRange`, NOT for `mediumRange`.** Watched hourly for
+three runs.
+
+| check | currentFlow | shortRange | mediumRange | longRange |
+|---|---|---|---|---|
+| 20:57Z baseline | 35 fresh | 35 fresh | **0 fresh / 34 exp** | **1 fresh / 26 exp** |
+| 21:17Z | 35 | 35 | 0 / 34 | 1 / 26 |
+| 22:17Z | 35 | 35 | 0 / 34 | **35 fresh / 0 exp** |
+| 23:17Z | 35 | 35 | 0 / 34 | 35 fresh / 0 exp |
+
+The 22:05 run triggered `longRange` with the reason
+`"upstream 2026-11-03T12:00:00Z newer than 2026-09-21T06:00:00Z"` — it had
+been stuck on a run from **21 September** — and reported
+`planned 105, written 105, failed 0`. The hourly ERROR log fell from
+`count: 60` to `count: 34`, which is now only the `mediumRange` documents.
+
+**What actually earned that, precisely: the schedule change, not the retry.**
+Across all three runs the retry succeeded **0 times** and the circuit
+breaker tripped **0 times**. Every one of the 35 `longRange` fetches
+succeeded first attempt. The retry and the breaker are deployed and
+unexercised — correct as far as the unit tests go, unproven in production.
+
+**`mediumRange` is untouched and the reason is upstream of this fix.** All
+three runs skipped it with `"probe reported no run this hour"`, so no fetch
+was ever attempted and neither the retry nor the breaker could fire. The
+probe (`publish-cadence-probe.ts`) makes exactly one attempt per endpoint,
+deliberately — its comment says a retry "would hide exactly the failure rate
+being measured". That is right for an instrument and wrong for a trigger:
+the probe loses the same ~11% lottery the fetcher does, and when it loses,
+the product is skipped for the whole hour.
+
+**Next lever, and it is not more retries:** separate the instrument from the
+trigger. The probe should keep its single honest sample for measurement, and
+the refresh should decide for these two products on its own evidence rather
+than on one sample taken five minutes earlier.
+
+## 2026-11-09 — production alerting, and the leading indicator it needed
+
+**Before this, nothing watched anything.** Zero alert policies, zero
+notification channels, zero log-based metrics, no log export. A store
+product was broken for six weeks; it logged 611 ERRORs naming the affected
+documents while the function reported 721 invocations and **zero failures**,
+because that failure is caught, logged, and returns success. No built-in
+"function failed" alert could ever have fired.
+
+**Created (REST API, as `jersondevs@gmail.com`):**
+- 1 email notification channel. Dan was NOT added; that needs his consent.
+- 6 log-based counter metrics: `store_window_expired`, `store_wrote_nothing`,
+  `store_unhealthy`, `gc_refused`, `push_send_failed`,
+  `builder_shipped_warning`.
+- **13 alert policies**, all enabled: P1 expired product, P3 wrote nothing,
+  P4a-e each scheduled job stopping, P6 out of memory, P8/P9/P10 flood
+  builder failed / did not run / shipped a warning, P11 destructive guard
+  tripped, P12 push delivery failing.
+
+**Code, deployed with it:** `storeRefreshHourly` now logs at ERROR when a run
+`ran && written === 0 && failed > 0`. That is the LEADING indicator the
+six-week outage lacked; the expired-window ERROR only fires hours after the
+data has already gone stale. `storeHealth` also stopped announcing a `:20`
+schedule that moved to `:05` on 2026-11-03.
+
+**Two API limits the plan did not know, both hit and worked around:**
+absence conditions cap at 23h30m, so a daily job cannot use one; and a
+threshold condition that treats missing data as a breach is rejected with a
+zero duration. Daily jobs therefore use a 24h sum, `COMPARISON_LT 1`,
+`EVALUATION_MISSING_DATA_ACTIVE`, duration 1h.
+
+**Deliberately NOT built:** an uptime check on `storeHealth`. It returns
+HTTP 200 for `degraded` and was measured reporting `"healthy"` on a day the
+heartbeat logged degraded, so a poll would have shown green through the
+entire outage.
+
+**Expect P1 to fire within hours. That is correct**, not a false alarm:
+`mediumRange` is known to go stale nightly between 00:00 and 08:00 UTC.
+
+Cost: $0. Counter metrics are free and measured ingestion is 0.030 GB/30d
+against a 50 GB allowance.
+
 | 2026-03-06 | 77b0cec | noaa-client.ts, notification-service.ts | Fix NOAA API response handling, improve error handling and return period cache fallback, fix unit conversion (CFS→CMS) in threshold comparison |
+
+## 2026-11-02 — `geoglows_forecast` deployed twice (ADR 0017)
+
+**Deploy 1: instrumentation.** Four timing lines inside `_build_payload`,
+around the deferred `geoglows` import and each of the three S3 reads. They
+are permanent — they print one line per request at INFO, prefixed `ADR0017`.
+
+**Deploy 2: two fixes the instrumentation exposed.**
+
+* `_candidate_dates()` no longer offers a run that cannot have published.
+  The daily GEOGLOWS run lands 10:15-10:30 UTC, not 00Z, so for eleven hours
+  of every day every request wasted a whole attempt — 2.7-11.6 s each.
+* `_return_periods()` is now its own `lru_cache` keyed on the river alone.
+  Return periods do not vary by date, but living inside the per-date loop
+  meant refetching them on every attempt at 2.2-6.3 s a time.
+
+Measured after: repeat of the same river 2.3 s -> 0.11 s; first fetch of a
+new river 11.2 s -> 8-10.6 s; cold container 20.5 s -> 18.2 s.
+
+Still open: `geoglows.data.forecast` and `forecast_stats` each take 8-11 s
+for a river, in parallel, and that is now the entire remaining cost.
+
+Deployed by: jersondevs@gmail.com. `firebase deploy --only functions:geoglows:geoglows_forecast`.
 | 2026-03-27 | 031b3fa | .env | Rotate NWM API key after accidental exposure; new key provided by Ben Lee (CIROH) |
 | 2026-07-11 | 26fd923 | package-lock.json | Security patch: `npm audit fix` on transitive deps (protobufjs 7.5.8→7.6.5 critical RCE/DoS, @grpc/grpc-js 1.14.3→1.14.4 two highs, form-data 2.5.5→2.5.6, qs, js-yaml). No source/behavior change; redeployed all 7 functions to run the patched deps. |
 | 2026-07-15 | 56b01c0 | notification-service.ts, geoglows-client.ts (new) | Add GEOGLOWS flood alerts. Notification service now reads `users/{uid}.favoriteSources`, keys pre-fetched data by source+reachId (comid/linkno can collide), and branches NWM vs GEOGLOWS per favorite. New geoglows-client fetches the GEOGLOWS proxy once for forecast + gumbel return periods, converting median CMS→CFS so the shared evaluator works unchanged; `source` added to the FCM data payload so taps open the right forecast API. Redeployed all 7 default-codebase functions under jersondevs@gmail.com. Requires the `users` composite index (deployed via `firebase deploy --only firestore:indexes`). |
@@ -25,3 +155,173 @@ Deployment history for RIVR Cloud Functions. Update this file whenever you deplo
 | 2026-08-30 | f2ea0cc, 5d97edd | store-upstream.ts, store-window.ts, store-firestore.ts, store-service.ts, store-gc.ts, store-keys.ts, notification-service.ts, stale-token-cleanup.test.ts | **Two more deploys (18:20 and 18:30 UTC), both `functions:default`, no functions added or removed — 7 store functions counted with `firebase functions:list`, `storeHealth` 200 healthy, zero store ERRORs after.** (1) **Seven findings from the Phase 9 independent review**, which PASSED all seven of the phase's claims and found only missing guards. Notification-relevant: `stale-token-cleanup.test.ts`'s APNs assertions matched raw source including comments, while its twin was hardened for exactly that reason the same day — now strips comments, and mutation-checked by satisfying the guard from a comment alone. Also: the island hold-cap wiring was untested on the SERVER (two mutations passed 446/446 — the sampler dropping `reachId` and the planner ignoring it), so the Firestore mapping was extracted to the pure `windowSampleFrom`; the client's `heldTooLong`/`runTooOld` wiring was unpinned the same way; and `canFetch` now takes a `reachId`, because **Hawaii and Puerto Rico have no medium or long range at all** and the first island favourite would otherwise have put two products per reach into permanent per-cycle fetch failure. (2) **`storeGcDaily` could never have collected the 31 documents left by the `currentFlow` rename** — a claim this file and the ADR both made and neither had checked. Running the real `selectGarbage` against production with `now` pushed 8 days forward returned `would delete: 18, retained: {still-followed: 167, unparseable-id: 31}` — zero of the renamed ones. Two independent rules each kept them: the rename made their product unknown so `parseStorageKey` returned null (retained as unparseable, by the deliberate rule that an unreadable id is never garbage), and their reaches are all still favourited. The GC now distinguishes a RETIRED product from a MALFORMED key — a well-formed id naming a product this codebase no longer has can only be something we used to write, so being followed is irrelevant, while a genuinely foreign id is still kept and the 7-day grace still applies. **Re-verified against production after the fix: 31 of 31 swept, `assertGcSane` passes at 23% of the collection, 167 live documents retained.** Deployed under jersondevs@gmail.com. |
 | 2026-09-22 | (pending deploy) | guest-gc.ts (new), index.ts | **`guestGcDaily` — a new scheduled function, NOT yet deployed.** ADR 0014 made the app open as a guest (anonymous Firebase user). An abandoned guest document keeps its favourited reaches in the store's hourly refresh cycle forever and, if alerts were turned on, keeps pushing to a phone nobody reads — so the lifecycle is owned here rather than by Firebase's anonymous auto-delete, which deletes the Auth user and LEAVES the document (exactly the wrong half, and deliberately left off). Runs 04:10 America/Denver: lists every Auth user, pairs them with `users/{uid}`, and deletes those with no sign-in provider whose newest sign of life (`lastActiveAt`, `lastLoginDate`, Auth creation time) is over 90 days old. The document is deleted BEFORE the Auth user, so a crash between the two leaves an inert identity rather than an orphaned document that still holds favourites. Three refusals, each pinned by a test: a user with ANY provider is never a candidate; a run that would delete more than 50% of anonymous users is refused (the clock-skew and date-parse failure shape); and an absolute cap of 500 per run bounds the blast radius on a day when the fraction is legitimately high. A refused run logs at ERROR and returns — it does not throw, because retrying the same inputs would only refuse again. 14 new tests, 468 total. **Deploy with `firebase deploy --only functions:default` under jersondevs@gmail.com when the app build ships; verify by COUNT (`firebase functions:list`), not by the deploy's exit status.** |
 | 2026-09-25 | fb5c556 | guest-gc.ts, index.ts | **`guestGcDaily` DEPLOYED.** Previously written and tested but never shipped — nothing reaped abandoned guests, and guests now exist in production (ADR 0014, from build 832). **Verified by COUNT, not by the deploy's exit status:** 19 functions before, 20 after, exactly one added (`guestGcDaily`) and **zero removed**; Cloud Scheduler shows `firebase-schedule-guestGcDaily-us-central1` at `10 4 * * *` ENABLED. Runs 04:10 America/Denver: lists every Auth user, pairs them with `users/{uid}`, and deletes those with no sign-in provider whose newest sign of life (`lastActiveAt`, `lastLoginDate`, Auth creation time) is over 90 days old — document first, then Auth user, so a crash between the two leaves an inert identity rather than an orphan still holding favourites. Three refusals, each pinned by a test: a user with ANY provider is never a candidate; more than 50% of anonymous users is refused (the clock-skew / date-parse failure shape); and an absolute cap of 500 per run. A refused run logs at ERROR and returns rather than throwing, since retrying the same inputs would only refuse again. **It has real work waiting**: the guest→account sign-in path deliberately leaves the guest Auth user and document behind, because every attempt to tidy them inline destroyed user data (832 emptied a guest's favourites, 843 deleted a real account). Nothing will be deleted for 90 days, so the first live deletions are not expected before late December 2026 — watch the run log then. Deployed under jersondevs@gmail.com. 468 functions tests. |
+
+## 2026-11-10 20:24 UTC — `functions:default` deployed (14 functions updated)
+
+Deployed by Claude at Jerson's explicit request ("I accept the deploy"),
+while he was travelling and unable to run it. Account verified first via
+`make check-account`: `jersondevs@gmail.com` on `ciroh-rivr-app` for both
+the Firebase CLI and gcloud.
+
+**What this ships:** backlog item 6, the fix for `mediumRange` going stale
+overnight. `decideTriggers` now attempts a product whose stored run is past
+half its run-age cap even when the probe drew a blank, provided upstream
+ANSWERED (a 200 with an empty section is a lost lottery; a timeout or 5xx is
+an outage and is still left alone). Plus the `probeRunsFromDocument`
+extraction that made the probe-document mapping testable.
+
+**The first attempt FAILED and shipped nothing.** The Firebase CLI checks a
+project's billing before deploying scheduled functions, and
+`cloudbilling.googleapis.com` had never been enabled on this project. The
+deploy aborted after packaging, before uploading. Enabled the API
+(free, read-only, reversible; `roles/editor` is enough) and retried.
+
+**Verified after, not assumed:**
+
+| Check | Result |
+|---|---|
+| `storeRefreshHourly` updateTime | `2026-11-10T20:24:53Z`, i.e. this deploy |
+| `storeHealth` `status` field | `healthy`, no problems listed |
+| functions updated | 14, all reporting successful update |
+
+`healthCheck` could not be read back: it now requires an admin API key. Its
+corrected `:05` schedule string is pinned by
+`health-schedule-drift.test.ts` instead, which is the stronger guard anyway.
+
+**STILL UNPROVEN, and this is the point of item 6.** That this actually ends
+the overnight staleness is reasoned from the mechanism, not observed. The
+affected window is 00:00 to 08:00 UTC, so the first real evidence is the
+morning of 2026-11-11: check `storeHealth` and look for
+`store run wrote nothing` in the logs.
+
+
+## 2026-11-10 20:4x UTC — `functions:geoglows` deployed (item 16), then a side effect undone
+
+Deployed at Jerson's explicit approval ("deploy the fix for global rivers
+failing to load"). Pre-flight: `make check-account` passed, and the Python
+venv was confirmed at **3.13**, because a 3.12 venv silently migrates the
+deployed runtime.
+
+**The intended change landed and is verified.** `geoglows-forecast` and
+`geoglows-reach-coords` both read `containerConcurrency: 1`, down from 80,
+captured before and after:
+
+| Service | Before | After |
+|---|---|---|
+| `geoglows-forecast` | 80 | **1** |
+| `geoglows-reach-coords` | 80 | **1** |
+
+**AND THE DEPLOY RESURRECTED FOUR RETIRED FUNCTIONS. I caused this, and
+undid it within minutes.** `functions_geoglows/main.py` still DEFINES the
+retired conditions pipeline, and `firebase deploy` deploys every function in
+a codebase, so deploying two live proxies also created:
+
+| Function | Scheduler job created |
+|---|---|
+| `geoglows_conditions_refresh` | `0 11 * * *`, ENABLED |
+| `geoglows_conditions_publish_global` | `30 11 * * *`, ENABLED |
+| `nwm_conditions_refresh` | `45 0,6,12,18 * * *`, ENABLED |
+| `geoglows_conditions_worker` | none (Pub/Sub consumer of the above) |
+
+This mattered beyond the billing. `geoglows_conditions_refresh` fans out
+across 125 VPUs at 4 GiB each, runs at **11:00 UTC, the same minute as
+`flood-builder-daily`**, and reads the same S3 buckets. So it could have
+slowed or interfered with the pipeline the map actually depends on, roughly
+14 hours later.
+
+**How it was visible:** the deploy log said "Successful **create** operation"
+for those four and "update" for everything else. That one word is the only
+signal, and it is easy to read past.
+
+Deleted all four; verified `us-west1` now lists only `flood-builder-daily`,
+and the live functions (`geoglows_forecast`, `geoglows_reach_coords`,
+`geoglows_stream_conditions`, `geoglows_conditions_latest`) are all ACTIVE.
+
+**Prevention, since the source still defines them:** `make deploy-geoglows`
+now prunes those four after every deploy and then FAILS if any conditions
+scheduler job survived in `us-west1`. Tested against the already-clean state.
+The real fix is deleting the dead code, which is proposed separately because
+it shares helpers with live code and is not a clean cut.
+
+**Still unproven:** that one request per instance ends the out-of-memory
+kills. There were three, all on 2026-11-03, so absence of new ones is weak
+evidence for a while. The sibling function has run this way for months.
+
+
+## 2026-11-27 — alert noise: one alert was lying, two were right
+
+Jerson reported a flooded inbox. Three Google Cloud alerts and the GitHub CI
+failure mail. All four are addressed; the causes were unrelated.
+
+### P4a "storeRefreshHourly stopped running" — FALSE, now fixed
+
+The function had run every hour without a miss. The alert was wrong.
+
+`conditionAbsent` was configured with no `crossSeriesReducer`, so Monitoring
+evaluated **each metric series separately**, and
+`cloudfunctions.googleapis.com/function/execution_count` carries a `status`
+label. A single timeout creates a `status=timeout` series; three hours later
+that series is absent and the policy announces the whole function has
+stopped.
+
+⏱ MEASURED 2026-11-27 · n=24 hourly points over 24 h · Monitoring API
+`timeSeries`, filter on `function_name="storeRefreshHourly"`:
+
+| Aggregation | Series | Hourly points in 24 h |
+|---|---|---|
+| as configured (per series) | 2 — `status=ok` and `status=timeout` | 22 and 2, each with gaps |
+| with `REDUCE_SUM` grouped by `function_name` | 1 | **24 of 24, no gaps** |
+
+**Changed in the Monitoring console API, not in code:** both
+`P4a storeRefreshHourly stopped running` and
+`P4b probePublishCadence stopped running` now set
+`crossSeriesReducer: REDUCE_SUM` with
+`groupByFields: ["resource.label.function_name"]`. They were the only two
+`conditionAbsent` policies in the project, and both had the flaw.
+
+A full backup of all 13 policies as they were before the edit is in the
+session scratch directory; the edit is two fields and is reversible by hand
+from the table above.
+
+### A real finding the broken alert was hiding
+
+`storeRefreshHourly` **timed out twice in 24 hours** (09:29 and 20:29 UTC
+series points under `status=timeout`). Nothing flagged it, because the alert
+that should have was the one crying wolf every day. Not investigated yet.
+
+### P3 "store run wrote nothing" — TRUE but expected, now retuned in code
+
+Deployed `d30f4e3` with `make deploy-functions`. All 14 TypeScript functions
+updated successfully; `storeHealth` returns `{"status":"healthy"}` after the
+deploy and the project still lists 20 functions.
+
+The alert was correct: those runs really did write nothing. The reason is
+NOAA declining to serve medium and long range, measured in the logs today at
+88 of 88 planned writes failed (08:05 UTC) and 152 of 176 (07:06), every one
+of them a "200 with no mediumRange section after 6 attempts" followed by the
+breaker's shut-window skip. ADR 0018 puts that data at ~35% availability.
+
+The run report now carries `upstreamDeclined` and `storeRefreshHourly` logs
+at WARNING when every failure is explained that way, ERROR otherwise. The
+`store_wrote_nothing` log metric keys on severity ERROR, so the alert
+narrows with **no change to the metric or the policy** — worth noting
+because it means reverting the code reverts the alert.
+
+One unexplained failure among eighty-seven declined ones still pages.
+
+### P1 "store product expired" — TRUE, not addressed
+
+15 `mediumRange` documents past their hold cap, which is the same NOAA
+reality one step later. Left alone deliberately: it is a real statement
+about real data, and silencing it would hide the thing we actually want to
+know if it spreads to `currentFlow` or `shortRange`. Noted: the 08:05 entry
+already listed `currentFlow` and `shortRange` for two reaches
+(`10376596`, `24279026`), which is worth a look on its own.
+
+### CI failure mail — unrelated, fixed separately
+
+Merged `1446d4f`. CI used `channel: stable`, stable moved to Flutter 3.50.1,
+and that version's Gradle plugin refuses any Gradle below 9.3.1 while this
+project is on 8.14.3. Every push failed the Android job. CI is now pinned to
+3.47.1, the version development builds with; the first run after the pin was
+green on both jobs.

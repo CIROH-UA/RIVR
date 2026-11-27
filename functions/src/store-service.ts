@@ -574,7 +574,7 @@ export async function runStoreStaticRefresh(
     planned: 0,
     written: 0,
     skippedSameRun: 0,
-    skippedLagging: 0,
+    skippedLagging: 0, upstreamDeclined: 0,
     failed: 0,
     reachesToRetry: [],
     results: [],

@@ -1,16 +1,32 @@
 # RIVR
 
-> **Open operational task — needs Cloudflare access to `hydromap.com` (Dan).**
-> All email from `hydromap.com` is being quarantined: the SPF record points at
-> a host that no longer exists, Workspace DKIM was never published, and DMARC
-> says `p=quarantine`. RIVR is live on both stores, so account holders cannot
-> complete a password reset. **No code change is involved** — two DNS records.
-> Full detail, evidence and verification steps: **issue #38**. Until it is
-> fixed, a locked-out user can be unblocked with an admin-generated reset link
-> (command in the issue).
-
-
 River flow monitoring and flood risk assessment mobile app. Democratizes access to the NOAA National Water Model, providing real-time river flow data, flood risk analysis via return period thresholds, and multi-range forecasting (short, medium, long range).
+
+## Every number in this file needs a stamp
+
+An audit on 2026-11-09 checked ~190 claims across these docs. 115 held, 52
+were stale and 29 were wrong. **The pattern was clean and it was not about
+writing quality: every claim resting on n ≤ 2 that could be checked came back
+wrong or stale, and every claim pinned by a test came back right, 21 for 21.**
+
+So a figure stated here is only usable if it says where it came from:
+
+```
+⏱ MEASURED <date> · n=<count> · <method>
+```
+
+**An unstamped number may not justify a decision or close a scope.** That is
+the rule, and it is retroactive — if you are about to rely on a bare number
+in this file, re-measure it first or mark the claim unverified. Three of the
+worst wrong turns in this project came from doing the opposite: a scope
+exclusion resting on a two-month-old figure that measured a different screen,
+a latency headline that was 95% the investigator's own probe traffic, and the
+GEOGLOWS publication window — wrong, spread to eight places, and sitting next
+to the words "do not re-derive it".
+
+Prefer pinning the number with a test over stamping it. A drift test is the
+only thing in this repo's history that has kept a number honest without
+anyone remembering to check.
 
 ## Tech Stack
 
@@ -164,7 +180,28 @@ gcloud logging read 'resource.type=cloud_run_job' --limit=30 --freshness=2h
 ```
 
 Container source is `~/Developer/rivr-tiles/cloudrun/` (not in this repo).
-Rebuild with `gcloud builds submit --tag us-west1-docker.pkg.dev/ciroh-rivr-app/rivr/flood-builder:latest`.
+**Rebuild needs TWO commands, and the first one is not optional:**
+
+```bash
+cd ~/Developer/rivr-tiles/cloudrun && ./check_in_sync.sh   # then:
+gcloud builds submit --tag us-west1-docker.pkg.dev/ciroh-rivr-app/rivr/flood-builder:latest
+```
+
+`cloudrun/build_flooded.py` is a COPY of `daily/build_flooded.py`, because
+Docker's `COPY` cannot reach outside the build context. **That copy went stale
+for months and it mattered.** It was taken 2026-08-19 at 16:13; the
+maintained script gained its "a restricted run must never publish" guard at
+19:10 the same day, and the copy never caught up. So the DEPLOYED image
+relaxed the plausibility gate for a `--vpu`/`--only` run and then published
+anyway, which is exactly the sequence that once replaced the live tileset
+with two reaches in Tanzania. The daily schedule passes no arguments, so the
+exposure was only ever the manual `gcloud run jobs execute --args=...`
+command, which is the command a person runs while testing.
+
+⏱ Copied forward and verified identical 2026-11-09. **The running image is
+still the old one** until someone rebuilds; nothing was deployed.
+`check_in_sync.sh` exits 1 when the two files differ (verified both ways
+against the real historical drift).
 
 **The job publishes Firebase Remote Config** as its last step, after Mapbox
 confirms processing:
@@ -367,6 +404,24 @@ git pull origin main
 git merge development
 git push origin main
 ```
+
+### Break-it review — required before anything ships
+
+**Invoke the `break-it-review` skill before every push that changes
+behaviour, and again before any store build.** Three questions, answered in
+writing: can you make the test pass while the feature is broken; can you
+reproduce the measurement that justified the change; what did the author
+claim without proving. A surviving mutation blocks the change.
+
+It is reviewed by someone who did not build it — in practice a fresh agent
+given the diff and the claim but NOT the author's reasoning. Auditors kept
+from the prior conclusions on 2026-11-03 found a six-week outage and four
+wrong claims; auditors shown them would have confirmed them.
+
+Everything else was already in place and did not work: the guest-mode chain
+that destroyed saved rivers, blocked every new user and deleted a real
+account went through correct branches, `--no-ff` merges and a green suite,
+across five builds.
 
 ### Commits
 - Imperative mood, concise (e.g., "Add notification frequency picker", "Fix forecast unit conversion")
@@ -633,7 +688,7 @@ fetching its own. All seven are deployed as of 2026-08-25 (verified by count,
 
 | Function | Cadence |
 |---|---|
-| `storeRefreshHourly` | :20 past — refreshes ONLY products whose upstream run advanced |
+| `storeRefreshHourly` | :05 past — refreshes ONLY products whose upstream run advanced |
 | `storeGeoglowsDaily` | 11:30 UTC — probes ONE reach for `forecast_date`, fans out only when the day's run advances |
 | `storeStaticDaily` | 02:30 UTC — river names + flood thresholds, only when missing or within 7 days of expiring |
 | `storeGcDaily` | 03:40 UTC — 7-day grace, refuses a bulk delete |
@@ -651,10 +706,29 @@ path picked the new one up as soon as it appeared. That is Phase 5 guard 2
 (two devices, one river, identical values) failing by construction every day,
 found from a device log rather than from review.
 
-**11:30 comes from a measurement this repo already held**:
-`functions_geoglows/main.py` records the daily run publishing at **10:15-10:30
-UTC**, from S3 Last-Modified on two consecutive days, and the flood builder is
-scheduled at 11:00 because of it. Do not re-derive it; do not call it unknown.
+**11:30 is after publication, and the flood builder's 11:00 is too.**
+
+⏱ MEASURED 2026-11-09 · n=5 consecutive days · `curl -I` on
+`geoglows-v2-forecasts/<YYYYMMDD>00.zarr/.zmetadata`, reading `Last-Modified`:
+the run lands **09:39-10:09 UTC, median 09:40** (10:00:25, 10:08:37, 09:39:06,
+09:39:46, 09:40:20 for the 5th to the 9th). `.zmetadata` is zarr's
+consolidated metadata, written after the arrays, so it is a fair proxy for
+"complete and readable".
+
+**This CORRECTS a number that stood here wrong, in eight places, for months.**
+It said 10:15-10:30 UTC from **two** consecutive days, with "do not re-derive
+it" beside it — and the audit's rule held again: every claim resting on n ≤ 2
+that could be checked came back wrong or stale. Nothing is broken by the
+correction and no schedule moves; both consumers already sit after the latest
+observed publication.
+
+`GeoglowsDataSource._publishHourUtc/_publishMinuteUtc` (10:30 UTC) is the time
+the run has FINISHED by, so it stays a valid upper bound, with ~21 minutes of
+margin over the worst sample. **Leave it alone for now**: a device therefore
+waits up to ~50 minutes longer than necessary for a forecast that already
+exists, and recovering that is worth a fortnight of samples first, because the
+failure to avoid is expiring BEFORE publication and putting every device into
+a retry loop against a run that is not there. Full table and method: ADR 0011.
 
 The hour is still not trusted on its own. `runGeoglowsRefresh` probes ONE reach
 for its `forecast_date` and fans out only when that date advances, so a late
@@ -740,7 +814,9 @@ and GEOGLOWS is 42h because a stored run legitimately reaches 35.5h before our
 old also reports `degraded`. Both log at ERROR.
 
 **GEOGLOWS values expire at PUBLICATION, not midnight.** It stamps its run 00Z
-but publishes 10:15-10:30 UTC. `GeoglowsDataSource.windowFor` expires at the
+but publishes in the morning UTC (measured 09:39-10:09, n=5, 2026-11-09; the
+client's 10:30 constant is the finished-by upper bound, see above).
+`GeoglowsDataSource.windowFor` expires at the
 next publication and takes the run received into account, retrying in 30
 minutes when publication is late. The old next-midnight window let a device
 hold yesterday's forecast a full extra day.
@@ -824,9 +900,22 @@ that read the Dart source off disk — a rename on either side fails CI
 audit found this sentence had been false the whole time)
 rather than silently storing documents the app never reads.
 
-**`publish_cadence_log` is the only collection that grows without bound**, and
-since 2026-08-29 it no longer does: a Firestore TTL on `expiresAt` deletes
-samples after 90 days. The field is separate from `sampledAt` on purpose — a
+**`publish_cadence_log` grows without bound again, on purpose, since
+2026-11-11.** The Firestore TTL on `expiresAt` is DISABLED and nothing
+deletes this collection.
+
+It had a 90-day TTL from 2026-08-29, because it was the one unbounded thing
+in the database. That was reversed when the collection turned out to be the
+only record of how NOAA actually behaves: ADR 0018 measures medium and long
+range at ~35% availability over 1,954 samples, and the TTL was going to
+delete the earliest evidence for that on 2026-11-20, nine days after the ADR
+was written. Jerson's call.
+
+The size argument lost rather than being ignored: a sample is ~2 KB and the
+probe writes one an hour, so a decade is on the order of 200 MB.
+`PROBE_RETENTION_MS` still stamps `expiresAt`, now ten years out rather than
+ninety days, so re-enabling the policy cannot silently destroy the history.
+A CSV export also lives at `docs/data/` as a second copy. The field is separate from `sampledAt` on purpose — a
 TTL fires once its field is in the PAST, so pointing one at `sampledAt` would
 delete every sample the moment it was written. `river_data` never needed this;
 it is overwritten in place and swept by `storeGcDaily`.
@@ -859,9 +948,181 @@ it every hourly run aborts on FAILED_PRECONDITION. Declared in
 **"No new run means zero fetches" is the whole point.** If upstream has not
 published, the run does nothing — verified through a real five-hour NOAA stall.
 
-**Never add retries to the store's fetchers.** A transient failure is recorded
-per reach and retried next cycle. Retrying inside a run hides the failure rate
-the Phase 0 probe exists to measure, and hammers whatever is already failing.
+**Never add retries to the store's fetchers — with ONE measured exception.**
+A transient failure is recorded per reach and retried next cycle. Retrying
+inside a run hides the failure rate the Phase 0 probe exists to measure, and
+hammers whatever is already failing. That still holds for every HTTP error,
+and a test pins it (`an HTTP error is NOT retried`).
+
+**The exception is a 200 carrying an empty section**, and it is why the store
+wrote nothing usable for `mediumRange` or `longRange` for six weeks. NOAA
+answers 200 with the requested section simply absent, as a per-request
+lottery inside a daily window: measured 2026-11-03, 3 full responses of 14
+for one reach inside five seconds while the window was open, 17 of 158
+pooled, and **0 of 700** across all 35 production reaches once it had shut.
+"Retried next cycle" never arrives, because the cycle is an hour and the
+window is narrower. Every `mediumRange` (34) and `longRange` (27) document
+was expired, `longRange` by a median of 43 days, while `storeHealth` returned
+503 "down" and an hourly ERROR log read `count: 61` that nobody was reading.
+
+`EMPTY_SECTION_ATTEMPTS = 6` in `store-upstream.ts` and the circuit breaker
+in `store-run.ts` (`WINDOW_PROBE_REACHES = 3`) are the two halves: retry into
+an open window, and stop paying for a shut one after three consecutive empty
+reaches. The failure rate stays visible — a retry that succeeds logs which
+attempt it was, and exhausting the budget throws `EmptySectionError` carrying
+the count.
+
+**`storeRefreshHourly` runs at :05, not :20.** The probe samples at :00-:01
+and the run must act while that evidence is still true. At :20 it was not:
+caught live on 2026-11-03, the 09:00 probe saw a run and the 09:20 fetch
+failed 25 of 25; the 10:00 probe saw one and 10:20 failed 35 of 35.
+
+**The data was there the whole time.** `noaa-nwm-pds` held the complete t00z
+and t06z `medium_range_mem1` runs (640 files, 26 GB) and the t00z
+`long_range_mem1` run while the API served nothing — and the NWPS API offers
+no `reference_time` parameter, so there is no way to ask for a run by name.
+This is worth raising with NOAA rather than only working around.
+
+### hydromap.com email quarantine — CLOSED 2026-11-09
+
+Recorded because the top of this file carried it as an open task for weeks
+after it was fixed, which is its own lesson: **an operational banner needs a
+closing check, or it goes on sending every reader after a solved problem.**
+
+All mail from the domain was being quarantined — the SPF include pointed at a
+host with no record (permerror), Workspace DKIM was never published, and DMARC
+says `p=quarantine`. Account holders could not complete a password reset.
+Fixed with two Cloudflare DNS records, no code. Issue #38 closed 03:23Z.
+
+⏱ MEASURED 2026-11-09 · n=1 query each · `dig +short TXT`:
+
+| Record | Value |
+|---|---|
+| `hydromap.com` | `v=spf1 include:_spf.google.com ~all` |
+| `_spf.google.com` | resolves to a real policy — this is the half that was broken |
+| `google._domainkey.hydromap.com` | `v=DKIM1; k=rsa; p=MIIBIjANBgkq…` published |
+| `_dmarc.hydromap.com` | `p=quarantine` — correct now that both align |
+
+**Not measured:** that a reset email now reaches an inbox. The records
+authenticate; delivery was not re-tested end to end. Firebase Auth sends from
+the default Firebase sender, so RIVR's own reset mail was never the part that
+depended on these records.
+
+### Each project has its own cloud identity (set up 2026-11-10)
+
+**RIVR's Firebase and GCP account is `jersondevs@gmail.com`. Oqupa's is
+`admin@oqupa.com`. Both are live at once and neither switches the other.**
+Jerson works on Oqupa constantly, so "just switch the account" was never an
+option, and getting it wrong is the kind of mistake you only notice after a
+deploy.
+
+| Tool | How it isolates |
+|---|---|
+| Firebase CLI | **Already per-directory**, nothing was configured. It keys `activeAccounts` by project path in its configstore. Verified: `firebase login:list` answers `jersondevs@gmail.com` in this directory and `admin@oqupa.com` from home and from `Oqupa-Platform`. |
+| gcloud | No per-directory concept, so it uses a named **configuration** plus direnv. `.envrc` here exports `CLOUDSDK_ACTIVE_CONFIG_NAME=rivr`, which applies to the current shell only. |
+
+Three gcloud configurations now exist. **`rivr` was created with
+`--no-activate`, so the active configuration is still `default` and Oqupa
+work was not touched:**
+
+| Config | Account | Project |
+|---|---|---|
+| `default` (active) | `admin@oqupa.com` | `ciroh-rivr-app` |
+| `oqupa` | `admin@oqupa.com` | `oqupa-production` |
+| `rivr` | `jersondevs@gmail.com` | `ciroh-rivr-app` |
+
+**Deploy through make, not firebase directly**, because the mechanism is
+invisible when it fails. If direnv has not been allowed, or the shell never
+entered this directory, gcloud quietly falls back to `admin@oqupa.com`.
+
+```bash
+make check-account      # fails loudly, naming the fix, if either tool is wrong
+make deploy-functions   # TypeScript: store refresh, alerting, notifications
+make deploy-geoglows    # Python: the GEOGLOWS proxies
+```
+
+**If the check fails, never fix it with `gcloud config set account`** at the
+top level. That changes the account Oqupa uses. Run `direnv allow` here, or
+prefix one command with `CLOUDSDK_ACTIVE_CONFIG_NAME=rivr`.
+
+**Oqupa never reaches RIVR's project** (sorted 2026-11-10 at Jerson's
+request). Oqupa legitimately uses several of its own projects and switches
+between them freely; the rule is only that RIVR's must not be one of them.
+
+The active `default` configuration had `project = ciroh-rivr-app`, so any
+command from an Oqupa directory without `--project` hit RIVR. It is now
+`oqupa-production`. Jerson changes that as he moves between Oqupa projects,
+which is fine; what matters is that RIVR's is not the value sitting there.
+Set by editing `~/.config/gcloud/configurations/config_default` directly
+(backed up first), because `gcloud config set` refuses non-interactively
+while that account needs reauthentication.
+
+**The real guarantee is IAM, not local config.** `admin@oqupa.com` has NO
+binding on `ciroh-rivr-app`, checked 2026-11-10 with
+`gcloud projects get-iam-policy`. A wrong default can only produce a
+permission error, never a wrong write. Local config decides which commands
+fail; IAM decides which can do damage.
+
+### Application Default Credentials are RIVR's, and that is a real trade
+
+⚠️ **DISPROVEN ADVICE, recorded so it is not repeated.** On 2026-11-10 I
+wrote that `gcloud auth application-default set-quota-project oqupa-production`
+was a harmless one-command cleanup. **It is neither harmless nor correct.**
+
+ADC is a SINGLE GLOBAL SLOT: one credential and one quota project for the
+whole machine, with no per-directory equivalent. It currently holds
+`jersondevs@gmail.com` with `quota_project_id = ciroh-rivr-app`, so it is
+entirely RIVR's. And `jersondevs@gmail.com` has no permission on
+`oqupa-production` (verified: `gcloud projects describe` is denied), so
+pointing the quota project there would aim RIVR's identity at a project it
+cannot use and break ADC for both sides.
+
+What this actually means, which is milder than it sounds: an Oqupa script
+using ADC authenticates as `jersondevs@gmail.com`, has no access, and fails
+with a permission error. Oqupa is not consuming anything of RIVR's; it simply
+cannot use that slot. The warning gcloud prints about the active project not
+matching the ADC quota project is cosmetic.
+
+Two real options, and it is Jerson's call because both sides are his:
+
+1. **Leave it as RIVR's.** Needs nothing. Oqupa scripts that want ADC fail on
+   credentials. This is the current state and the recommendation unless an
+   Oqupa script is actually blocked.
+2. **Give it to Oqupa** with `gcloud auth application-default login` as
+   `admin@oqupa.com`. Oqupa scripts then work and RIVR's local scripts need
+   the same treatment when working here.
+
+RIVR's `.envrc` exports `GOOGLE_CLOUD_QUOTA_PROJECT=ciroh-rivr-app` either
+way, so the quota half is already pinned for RIVR regardless of which option
+is taken.
+
+### Firestore protection state
+
+⏱ MEASURED 2026-11-09. **Delete protection is ENABLED** (enabled that day,
+read back as `DELETE_PROTECTION_ENABLED`). `gcloud firestore databases delete`
+will refuse until someone explicitly clears the flag.
+
+**PITR and scheduled backups are both OFF, and there are zero backups.** So
+the recovery story today is: deletion is blocked, and anything short of
+deletion (a bad bulk write, a wrong migration) is NOT recoverable. Version
+retention is the default 3600s.
+
+Both remaining options bill on stored volume, so they are Jerson's call:
+
+```bash
+gcloud firestore databases update --database="(default)" --enable-pitr \
+  --project=ciroh-rivr-app
+gcloud firestore backups schedules create --database="(default)" \
+  --recurrence=daily --retention=7d --project=ciroh-rivr-app
+```
+
+Check the state with:
+
+```bash
+gcloud firestore databases describe --database="(default)" \
+  --project=ciroh-rivr-app \
+  --format="value(deleteProtectionState,pointInTimeRecoveryEnablement)"
+```
 
 **Release tracking:** When bumping the version or build number in `pubspec.yaml`, add an entry to `app_releases.md` at the project root.
 **Cloud Functions tracking:** When deploying Cloud Functions, add an entry to `notifications_history.md` at the project root.

@@ -22,6 +22,7 @@ import 'package:rivr/services/4_infrastructure/river_data/narrow_nwm_payloads.da
 import 'package:rivr/services/4_infrastructure/river_data/reach_metadata_payload.dart';
 import 'package:rivr/models/1_domain/features/map/selected_reach.dart';
 import 'package:rivr/ui/2_presentation/features/map/widgets/components/reach_action_buttons.dart';
+import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 
 /// Bottom sheet for a tapped stream, loaded progressively (ADR 0011 Phase 1).
 ///
@@ -95,14 +96,35 @@ class ReachDetailsBottomSheet extends StatefulWidget {
 
 class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
 
-  // Progressive loading states
-  bool _isLoadingFlow = false;
-  bool _isLoadingClassification = false;
+  // Progressive loading states.
+  //
+  // Both start TRUE because initState calls _loadDataProgressively
+  // unconditionally, so "not loading" was never a state the first frame was
+  // actually in. It mattered once the header's no-flash rule started reading
+  // this flag: with a false first frame an NWM reach painted `Stream <id>`
+  // for one frame before the flag flipped, which is the flip the rule
+  // exists to prevent.
+  bool _isLoadingFlow = true;
+  bool _isLoadingClassification = true;
+
+  /// Whether the NAME is still coming. Separate from [_isLoadingFlow] on
+  /// purpose: the three reads are issued together and finish in any order, so
+  /// the flow can land while the name is still in flight. The header's
+  /// no-flash rule has to key on this one — keyed on the flow it showed the
+  /// reach id the moment a fast flow read completed, which is exactly the
+  /// flash it was written to prevent.
+  bool _isLoadingName = true;
   String? _errorMessage;
 
   // Essential data
   String? _riverName;
   String? _formattedLocation;
+
+  /// The geocoded CITY for a GEOGLOWS reach. It names the stream in the header
+  /// ("Stream near Provo") and nowhere else: it is deliberately not written
+  /// into [_riverName], which is handed on to favourites as if it were a real
+  /// river name. Mirrors `_geoCity` on the forecast page.
+  String? _geoCity;
   double? _currentFlow;
   String? _flowCategory;
   double? _latitude;
@@ -216,29 +238,35 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Show loading state until we have the real river name
-                if (_riverName != null)
-                  Text(
-                    _riverName!,
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                      color: CupertinoColors.label.resolveFrom(context),
-                    ),
-                  )
-                else if (_isLoadingFlow)
-                  Row(
-                    children: [
-                      Container(
-                        width: 120,
-                        height: 18,
-                        decoration: BoxDecoration(
-                          color: CupertinoColors.systemGrey4.resolveFrom(
-                            context,
-                          ),
-                          borderRadius: BorderRadius.circular(4),
+                // This used to be a grey 120x18 rectangle for the whole
+                // load, which on a cold global river is a measured p50 of
+                // 22.47 s (ADR 0017, n=45) of not telling the user what they
+                // tapped. What replaces it is NOT "always show the id", and
+                // the distinction is the whole of [_headerName]: on GEOGLOWS
+                // the id-derived name is the final answer, on NWM it would be
+                // a flash replaced a moment later by the real one.
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        _headerName,
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          color: CupertinoColors.label.resolveFrom(context),
                         ),
                       ),
+                    ),
+                    // Gated on the load alone. It was gated on
+                    // `_isLoadingFlow && _riverName == null`, which left one
+                    // real state with no loading signal anywhere on the
+                    // sheet: an NWM reach whose name had landed while its
+                    // flow was still outstanding showed a name, a stream
+                    // order and a collapsed disclosure, and looked finished.
+                    // Review found it; the repo's own retaken Phase 0 table
+                    // puts the light NOAA endpoints at 94% around 4 s, so
+                    // that window is not hypothetical.
+                    if (_isLoadingFlow) ...[
                       const SizedBox(width: 8),
                       const SizedBox(
                         width: 12,
@@ -246,18 +274,8 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
                         child: CupertinoActivityIndicator(radius: 6),
                       ),
                     ],
-                  )
-                else
-                  Text(
-                    widget
-                        .selectedReach
-                        .displayName, // Fallback if loading failed
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                      color: CupertinoColors.label.resolveFrom(context),
-                    ),
-                  ),
+                  ],
+                ),
                 const SizedBox(height: 4),
                 Text(
                   widget.selectedReach.streamOrderDescription,
@@ -270,24 +288,61 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
             ),
           ),
 
-          // Loading indicator or close button
-          if (_isLoadingFlow)
-            const CupertinoActivityIndicator(radius: 8)
-          else
-            CupertinoButton(
-              padding: EdgeInsets.zero,
-              onPressed: () => Navigator.pop(context),
-              child: Icon(
-                CupertinoIcons.xmark_circle_fill,
-                color: CupertinoColors.systemGrey2.resolveFrom(context),
-                size: 24,
-                semanticLabel: 'Close',
-              ),
+          // The close button is ALWAYS here. It used to be swapped for a
+          // spinner while loading, which removed the one control that
+          // dismisses the sheet for exactly as long as the wait lasted. The
+          // sheet is barrier-dismissible, so nobody was trapped, but nothing
+          // on screen said so. Loading is reported next to the name and in
+          // the notice below, neither of which costs the user a way out.
+          CupertinoButton(
+            padding: EdgeInsets.zero,
+            onPressed: () => Navigator.pop(context),
+            child: Icon(
+              CupertinoIcons.xmark_circle_fill,
+              color: CupertinoColors.systemGrey2.resolveFrom(context),
+              size: 24,
+              semanticLabel: 'Close',
             ),
+          ),
         ],
       ),
     );
   }
+
+  /// What the header shows, and the two paths differ on purpose.
+  ///
+  /// GEOGLOWS carries no upstream river name at all, so `Stream <id>` IS the
+  /// final answer and withholding it buys nothing but a blank header for a
+  /// measured p50 22.47 s (ADR 0017, n=45).
+  ///
+  /// NWM does carry a real name, and `reachMetadata` is the cheapest of the
+  /// three reads, so showing the id first would flash a value that is
+  /// replaced a moment later. ADR 0017 already records "the page can show the
+  /// reach id as its name during the wait, because that is the final value
+  /// arriving early" as FALSE for exactly this reason, and
+  /// `reach_forecast_page_test.dart` guards the no-flash behaviour on the
+  /// sibling screen. The first version of this sheet change reintroduced the
+  /// flip one tap away from that guard; this is the same policy as the
+  /// forecast page, so the two screens now agree.
+  ///
+  /// The id is still the fallback once loading ends without a name, which is
+  /// what `displayName` was always for.
+  String get _headerName {
+    final loaded = _riverName;
+    if (loaded != null && loaded.isNotEmpty) return loaded;
+    if (_isLoadingName && !_isGlobalRiver) return '';
+    final city = _geoCity;
+    if (_isGlobalRiver && city != null && city.isNotEmpty) {
+      return 'Stream near $city';
+    }
+    return widget.selectedReach.displayName;
+  }
+
+  /// Only GEOGLOWS reaches wait on the slow path. US reaches read NOAA
+  /// through the store and are not what ADR 0017 measured, so telling their
+  /// users about a 20-30 second GEOGLOWS fetch would be false.
+  bool get _isGlobalRiver =>
+      widget.selectedReach.source == ForecastSource.geoglows;
 
   Widget _buildContent() {
     return Padding(
@@ -297,6 +352,14 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
           // Flow first, metadata second. The old order led with Reach ID and
           // coordinates, so the sheet answered "which reach is this" before
           // "is the river high" — which is the question that opened it.
+          // Above the rest on purpose: a review found the same element sat
+          // below the fold on a 375x667 screen when it was placed after the
+          // loading content, and off-screen entirely at larger text sizes.
+          if (_isGlobalRiver && _isLoadingFlow)
+            const SlowLoadNotice(
+              headline: SlowLoadNotice.geoglowsHeadline,
+              explanation: SlowLoadNotice.geoglowsExplanation,
+            ),
           if (_errorMessage != null) _buildErrorCard(),
           if (_currentFlow != null) ...[
             ReachFlowTiles(
@@ -406,6 +469,12 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
   void _retryLoad() {
     setState(() {
       _errorMessage = null; // defensive: _retryLoad already clears it
+      // Cleared so a retry cannot render the waiting notice above a flow
+      // value from the previous attempt. Not reachable today — the only
+      // cards that offer Retry require there to be no flow — but the notice
+      // is new and the pairing would be a lie if a future path allowed it.
+      _currentFlow = null;
+      _isLoadingName = true;
       _isLoadingFlow = true;
       _isLoadingClassification = true;
     });
@@ -580,10 +649,15 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     // 2026-08-22 outage this kept answering while every flow series 504'd.
     unawaited(repo.read(keyFor(ForecastProduct.reachMetadata)).then((entry) {
       logTiming('reachMetadata', entry != null);
-      if (!mounted || entry == null) return;
+      if (!mounted) return;
+      if (entry == null) {
+        setState(() => _isLoadingName = false);
+        return;
+      }
       final m = ReachMetadataPayload.decode(entry);
       anySucceeded = true;
       setState(() {
+        _isLoadingName = false;
         _riverName = m.riverName;
         _formattedLocation = m.formattedLocation;
         _latitude = m.latitude;
@@ -596,6 +670,7 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
       }
     }, onError: (Object e) {
       logTiming('reachMetadata', false);
+      if (mounted) setState(() => _isLoadingName = false);
       _failedProducts.add('name');
       AppLogger.warning('ReachDetailsSheet', 'Reach metadata failed: $e');
     }).whenComplete(markSettled));
@@ -672,6 +747,32 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
 
 
 
+  /// GEOGLOWS streams are unnamed, so the geocode supplies the header's place
+  /// ("Stream near {city}") and the location handed to share. Best-effort: a
+  /// failure or an empty answer leaves `Stream <id>`, which is still true.
+  ///
+  /// The catch covers the geocode only, for the reason given on
+  /// [_fillPlaceLabel].
+  void _fillGeoglowsPlaceLabel(double lat, double lon) {
+    unawaited(_geocoder
+        .reverseGeocode(lat, lon)
+        .catchError((Object e) {
+      AppLogger.debug('ReachDetailsSheet', 'GEOGLOWS place unavailable: $e');
+      return <String, String?>{};
+    }).then((geo) {
+      if (!mounted) return;
+      final city = geo['city'];
+      if (city == null || city.isEmpty) return;
+      final label = [city, geo['country']]
+          .where((s) => s != null && s.isNotEmpty)
+          .join(', ');
+      setState(() {
+        _geoCity = city;
+        _formattedLocation = label;
+      });
+    }));
+  }
+
   /// GEOGLOWS reach preview: current flow from the proxy (median of the latest
   /// forecast). GEOGLOWS streams are unnamed, so displayName falls back to
   /// `Stream <id>`. Flood classification for GEOGLOWS is not wired yet.
@@ -679,6 +780,19 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     // From initState — see the field declarations.
     final repo = _repo;
     final unitService = _unitService;
+
+    // STARTED FIRST, before the forecast read. It needs only the tap
+    // coordinates, against a forecast measured at p50 22.47 s cold (ADR 0017,
+    // n=45). The geocode's own latency is NOT measured; the claim is only
+    // that it no longer waits behind the forecast, so the place appears as
+    // soon as the geocoder answers rather than after the whole wait. Once per sheet: a Retry re-runs this method and the place
+    // has not moved.
+    if (_geoCity == null) {
+      _fillGeoglowsPlaceLabel(
+        widget.selectedReach.latitude,
+        widget.selectedReach.longitude,
+      );
+    }
     GeoglowsForecast? forecast;
     try {
       final entry = await repo.read(
@@ -712,7 +826,8 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     final fc = forecast;
     setState(() {
       _riverName = null;
-      _formattedLocation = '';
+      // _formattedLocation is NOT touched here. It used to be reset to '',
+      // which threw away the place the geocode had already put on screen.
       _currentFlow = fc.currentMedian;
       // GEOGLOWS return periods (Gumbel) come in the model's unit, same as
       // currentMedian — classify through the one app-wide ladder instead of

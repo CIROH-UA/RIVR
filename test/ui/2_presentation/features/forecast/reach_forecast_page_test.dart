@@ -30,6 +30,7 @@ import 'package:rivr/services/4_infrastructure/river_data/geoglows_forecast_payl
 import 'package:rivr/ui/1_state/features/forecast/reach_data_provider.dart';
 import 'package:rivr/ui/1_state/shared/section_load_state.dart';
 import 'package:rivr/ui/2_presentation/features/forecast/pages/reach_forecast_page.dart';
+import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 
 import '../../../../helpers/fake_data.dart';
 
@@ -1799,4 +1800,287 @@ void _r2_7Tests() {
     });
   });
 
+  // ── Honest waiting on a cold global river (ADR 0017) ───────────────────────
+  //
+  // ADR 0017's 30-day log segmentation: cold container p50 22.47 s (n=45),
+  // warm container asking for a river it has not fetched 7.99 s (n=86),
+  // in-process cache hit ~0 s (n=108) — and of the ten requests from the real
+  // app, median 24.0 s, every one of them cold, because the proxy runs at
+  // min_instances=0. The page showed a shimmer skeleton and a BLANK title for
+  // all of it, so it read as broken rather than slow.
+  //
+  // An earlier version of this block justified the threshold with a "warm path"
+  // of 0.10-0.13 s. Those were repeat calls for the SAME river, so they
+  // measured the proxy's per-river in-process cache — the same error ADR 0017
+  // documents under "It is NOT mainly cold start — I got this wrong first".
+  // The threshold is a judgement; what it is pinned to here is behaviour.
+  //
+  // `_loadGeoglows` awaits exactly ONE thing, so there is no sequence of steps
+  // to narrate. These tests pin the honest things instead: the real place name
+  // during the wait, a notice that stays off a fast load, and an elapsed count
+  // that keeps moving.
+  group('slow global load', () {
+    RiverDataEntry geoEntry(String reachId) => RiverDataEntry(
+          key: RiverDataKey(
+            source: ForecastSource.geoglows,
+            reachId: reachId,
+            product: ForecastProduct.geoglowsForecast,
+          ),
+          window: _window(),
+          unit: 'CFS',
+          payload: GeoglowsForecastPayload.encode(_geoglowsForecast()),
+        );
+
+    testWidgets('GEOGLOWS: the name shows immediately, not after the fetch',
+        (tester) async {
+      _registerRepo(geoEntry('210230337'),
+          delay: const Duration(seconds: 30));
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '210230337',
+        source: ForecastSource.geoglows,
+      )));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // A GEOGLOWS reach has no upstream name: `_loadGeoglows` sets exactly
+      // this string when it lands, so showing it now is the FINAL value, not a
+      // placeholder that will be replaced. That is why this is honest here and
+      // would not be on the NWM path, where a real river name is coming.
+      expect(find.text('Stream 210230337'), findsOneWidget,
+          reason: 'the title was blank for the full 26 s cold wait');
+
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pump(const Duration(milliseconds: 50));
+    });
+
+    testWidgets('GEOGLOWS: a warm load never shows the waiting notice',
+        (tester) async {
+      _registerRepo(geoEntry('210230337'),
+          delay: const Duration(milliseconds: 150));
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '210230337',
+        source: ForecastSource.geoglows,
+      )));
+
+      // Walk the whole first second in 50 ms steps. A warm read is 0.10-0.13 s
+      // measured, so it completes inside this loop; the notice must not appear
+      // at ANY frame. This is the test that fails if the threshold is removed.
+      for (var i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('Fetching the global forecast'), findsNothing,
+            reason: 'frame ${i + 1}: a notice on a 150 ms load is noise');
+      }
+    });
+
+    testWidgets('GEOGLOWS: a cold load explains itself and counts the wait',
+        (tester) async {
+      _registerRepo(geoEntry('210230337'),
+          delay: const Duration(seconds: 30));
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '210230337',
+        source: ForecastSource.geoglows,
+      )));
+
+      // BOTH SIDES of the threshold are pinned, at the exact second. Asserting
+      // only "silent at 1 s, visible at 4 s" left the boundary free: review
+      // mutated the threshold from 3 to 4 and the suite stayed green, because
+      // a notice that first appears at 4 s satisfies both of those.
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Fetching the global forecast'), findsNothing,
+          reason: 'one second in is still inside the warm range');
+
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Fetching the global forecast'), findsNothing,
+          reason: 'two seconds is the last silent second');
+
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Fetching the global forecast'), findsOneWidget,
+          reason: 'three seconds is the threshold, exactly');
+      // The sentence itself is pinned once, in the sheet's test, against the
+      // shared constant. Here we pin that this page renders THAT constant and
+      // not a second literal copy of its own, which is how the two surfaces
+      // drifted apart in the first place.
+      expect(find.text(SlowLoadNotice.geoglowsExplanation), findsOneWidget);
+      // The elapsed count is what separates "slow" from "hung" over a 26 s
+      // wait. Pinned exactly: a tick that stops advancing still renders the
+      // notice, so only the number catches it.
+      expect(find.text('3s'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.text('7s'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 25));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('Fetching the global forecast'), findsNothing,
+          reason: 'the forecast landed — the notice must go with the skeleton');
+    });
+
+    testWidgets('GEOGLOWS: the notice stops ticking when the page goes away',
+        (tester) async {
+      _registerRepo(geoEntry('210230337'),
+          delay: const Duration(seconds: 30));
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '210230337',
+        source: ForecastSource.geoglows,
+      )));
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.text('Fetching the global forecast'), findsOneWidget);
+
+      // Leaving the page mid-wait is the normal thing to do on a 26 s load.
+      // A periodic timer never completes on its own, so if dispose does not
+      // cancel it the framework fails this test with a pending-timer error.
+      await tester.pumpWidget(const CupertinoApp(home: SizedBox()));
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pump(const Duration(milliseconds: 50));
+    });
+
+    // CONTROL (independent review, 2026-11-27). Nothing in the suite asserted
+    // the NWM title stays blank while loading, so replacing the whole
+    // `(_loading && !_isGeoglows)` scoping with an unconditional fallback —
+    // deleting the distinction the getter's doc comment spends six lines on —
+    // left all 350 UI tests green.
+    testWidgets('NWM: the title does not flash the reach id while loading',
+        (tester) async {
+      _registerRepo(
+        RiverDataEntry(
+          key: const RiverDataKey(
+            source: ForecastSource.nwm,
+            reachId: '23021904',
+            product: ForecastProduct.reachSummary,
+          ),
+          window: _window(),
+          unit: 'CFS',
+          payload: const <String, dynamic>{},
+        ),
+        byProduct: _narrowPayloads(),
+        delay: const Duration(seconds: 30),
+      );
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '23021904',
+        source: ForecastSource.nwm,
+      )));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // A real upstream name is coming on this path, so an id shown now would
+      // be replaced by it — the flip the GEOGLOWS side avoids by resolving its
+      // geocode first.
+      expect(find.text('Stream 23021904'), findsNothing);
+
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pump(const Duration(milliseconds: 50));
+    });
+
+    // CONTROL (independent review, 2026-11-27). The only test pinning "a
+    // loading page shows a skeleton" is NWM-only, so dropping
+    // `_ForecastSkeleton()` out of the restructured GEOGLOWS branch — leaving
+    // three seconds of blank page and then a line of text — passed the suite.
+    testWidgets('GEOGLOWS: the skeleton still renders, before and with the '
+        'notice', (tester) async {
+      _registerRepo(geoEntry('210230337'),
+          delay: const Duration(seconds: 30));
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '210230337',
+        source: ForecastSource.geoglows,
+      )));
+
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(Shimmer), findsWidgets,
+          reason: 'before the threshold the skeleton is the whole screen');
+
+      await tester.pump(const Duration(seconds: 4));
+      expect(find.byType(Shimmer), findsWidgets,
+          reason: 'the notice is added to the skeleton, not swapped for it');
+      expect(find.text('Fetching the global forecast'), findsOneWidget);
+
+      // The counter is the element that distinguishes slow from hung, so it
+      // must sit ABOVE the skeleton where a short viewport cannot clip it.
+      expect(tester.getCenter(find.text('4s')).dy,
+          lessThan(tester.getCenter(find.byType(Shimmer).first).dy),
+          reason: 'the notice must come first in the scroll order');
+
+      await tester.pump(const Duration(seconds: 27));
+      await tester.pump(const Duration(milliseconds: 50));
+    });
+
+    // CONTROL (independent review, 2026-11-27). The first version of this
+    // change showed `Stream <id>` for the whole ~22 s wait and let the geocode
+    // replace it with `Stream near <city>` at the END, creating a visible flip
+    // 22 seconds in. No test saw it: the "name shows immediately" test passes
+    // no lat/lon, so the geocode returns at its first line and cannot flip
+    // anything. This is that case, combined.
+    testWidgets('GEOGLOWS: the real place name arrives during the wait, '
+        'not after it', (tester) async {
+      _registerRepo(geoEntry('210230337'),
+          delay: const Duration(seconds: 30));
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '210230337',
+        source: ForecastSource.geoglows,
+        lat: 40.2,
+        lon: -111.6,
+      )));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Still loading — the forecast is 30 s away — and the header already
+      // carries the geocoded name rather than the reach id.
+      expect(find.text('Fetching the global forecast'), findsNothing,
+          reason: 'this asserts the state DURING the load, before 3 s');
+      expect(find.text('Stream near Testville'), findsOneWidget);
+      expect(find.text('Stream 210230337'), findsNothing,
+          reason: 'the id must not still be on screen once the city is known');
+      // The SUBTITLE too, and separately. Mutating the forecast's own
+      // `formattedLocation` back to a literal '' survived everything else:
+      // the geocode normally lands first now, so a literal there wipes a
+      // subtitle that is already on screen and nothing re-resolves it.
+      expect(find.text('Testville, US'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // And the forecast landing must not revert either of them.
+      // `_loadGeoglows` builds the name from `_fallbackName` and the subtitle
+      // from `_placeLabel`; a literal in either place puts the id back or
+      // blanks the location.
+      expect(find.text('Stream near Testville'), findsOneWidget);
+      expect(find.text('Stream 210230337'), findsNothing);
+      expect(find.text('Testville, US'), findsOneWidget);
+    });
+
+    testWidgets('NWM: the global notice never appears on a domestic river',
+        (tester) async {
+      _registerRepo(
+        RiverDataEntry(
+          key: const RiverDataKey(
+            source: ForecastSource.nwm,
+            reachId: '23021904',
+            product: ForecastProduct.reachSummary,
+          ),
+          window: _window(),
+          unit: 'CFS',
+          payload: const <String, dynamic>{},
+        ),
+        byProduct: _narrowPayloads(),
+        delay: const Duration(seconds: 30),
+      );
+
+      await tester.pumpWidget(_wrap(const ReachForecastPage(
+        reachId: '23021904',
+        source: ForecastSource.nwm,
+      )));
+      await tester.pump(const Duration(seconds: 10));
+
+      // The copy names a cause that is only true of GEOGLOWS, and the NWM path
+      // paints its three products independently as they land. Scoping is part
+      // of the change, not an accident of where the widget was placed.
+      expect(find.text('Fetching the global forecast'), findsNothing);
+
+      await tester.pump(const Duration(seconds: 21));
+      await tester.pump(const Duration(milliseconds: 50));
+    });
+  });
 }

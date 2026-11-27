@@ -13,6 +13,22 @@ import 'package:rivr/services/4_infrastructure/shared/service_result.dart';
 /// Service for fetching data from NOAA APIs
 /// Integrates with existing AppConfig and ErrorService
 /// With selective loading for better performance
+/// Thrown when we could not find out whether a reach has return periods.
+///
+/// Deliberately distinct from an empty result. Empty means upstream answered
+/// and the reach has no thresholds; this means it did not answer. Collapsing
+/// the two is what let a timeout remove flood risk from a river for 30 days.
+class ReturnPeriodsUnavailable implements Exception {
+  final String reachId;
+  final String cause;
+
+  ReturnPeriodsUnavailable(this.reachId, this.cause);
+
+  @override
+  String toString() =>
+      'ReturnPeriodsUnavailable($reachId): $cause — not cached, will retry';
+}
+
 class NoaaApiService implements INoaaApiService {
   final http.Client _client;
   final IFlowUnitPreferenceService _unitService;
@@ -231,17 +247,38 @@ class NoaaApiService implements INoaaApiService {
           return [];
         }
       } else if (response.statusCode == 404) {
+        // A real answer: upstream knows this reach and has no thresholds for
+        // it. Empty is the truth, and caching it is correct.
         AppLogger.debug('NoaaApi', 'No return periods found for reach: $reachId');
-        return []; // Return empty list instead of throwing
+        return [];
       } else {
-        AppLogger.debug('NoaaApi', 'Return period API error: ${response.statusCode}');
-        return []; // Return empty list for non-critical data
+        // NOT an answer. We did not find out.
+        throw ReturnPeriodsUnavailable(reachId, 'HTTP ${response.statusCode}');
       }
+    } on ReturnPeriodsUnavailable {
+      rethrow;
     } catch (e) {
+      // A timeout, a socket error, a malformed body. Also not an answer.
+      //
+      // This used to return `[]` for all of it, with the comment "they're
+      // supplementary data, don't throw so reach loading doesn't fail". The
+      // intent was right and the mechanism was not: `[]` travels on as an
+      // ordinary SUCCESS, gets the near-static THIRTY-DAY window that
+      // returnPeriods carries, and is cached and judged confirmed — maxHold
+      // is 32 days and the product has no maxRunAge entry, so nothing marks
+      // it stale and no later read retries.
+      //
+      // One transient failure therefore removed flood risk from a river for
+      // a month: the category read NoData, the badge and the card animation
+      // went flat, the gauge lost its zones, and the sync banner stayed
+      // silent the whole time because the entry looked current. In a flood
+      // app. Audited 2026-11-09.
+      //
+      // Throwing keeps the original intent — callers still treat return
+      // periods as optional — while making sure a failure is never mistaken
+      // for a fact and never cached as one.
       AppLogger.error('NoaaApi', 'Error fetching return periods', e);
-      // Don't throw for return periods - they're supplementary data
-      // Just return empty list so reach loading doesn't fail
-      return [];
+      throw ReturnPeriodsUnavailable(reachId, e.toString());
     }
   }
 
@@ -298,7 +335,9 @@ class NoaaApiService implements INoaaApiService {
           'NoaaApi',
           'Successfully fetched and converted $series forecast to ${_unitService.currentFlowUnit}',
         );
-        return convertedData;
+        return sectionKey == null
+            ? convertedData
+            : _onlyRequestedSection(convertedData, sectionKey);
       } else if (response.statusCode == 404) {
         throw Exception('$series forecast not available for reach: $reachId');
       } else {
@@ -326,6 +365,64 @@ class NoaaApiService implements INoaaApiService {
       default:
         return null;
     }
+  }
+
+  /// Every forecast section NOAA can put in a streamflow body.
+  ///
+  /// Listed here rather than derived from [_seriesToSectionKey], which maps
+  /// only the three sections a caller may ASK for. `analysisAssimilation` and
+  /// `mediumRangeBlend` have no `?series=` value and no product of their own,
+  /// so they are nobody's answer and must still be removed from everybody
+  /// else's.
+  static const Set<String> _forecastSections = {
+    'analysisAssimilation',
+    'shortRange',
+    'mediumRange',
+    'mediumRangeBlend',
+    'longRange',
+  };
+
+  /// Reduce a NOAA streamflow body to the ONE section that was asked for,
+  /// keeping everything that is not a forecast section (`reach`, and the unit
+  /// stamp this service writes).
+  ///
+  /// `?series=` is a filter upstream honours only sometimes. When the filtered
+  /// call comes back with the requested section empty we refetch the
+  /// UNFILTERED body, which carries every section — and that whole body used
+  /// to be returned to the caller. The caller is a cache keyed by PRODUCT, so
+  /// a `mediumRange` request that fell back stored a full copy of short range
+  /// inside the medium-range entry, on medium range's 6-hour window.
+  ///
+  /// Two things went wrong with that, both observed:
+  ///
+  /// * `ReachDataProvider._mergeForecastData` lets whichever section load
+  ///   lands LAST win, so the hourly chart and the gauge could be driven by
+  ///   that stale copy instead of by the dedicated short-range entry on its
+  ///   1-hour window — differing between two opens of the same page for no
+  ///   reason the user can see.
+  /// * It defeated the empty-section guard. `NwmDataSource` refuses to store
+  ///   a payload with nothing readable in it, but asks that question of the
+  ///   payload as a whole (deliberately — naming a section per product would
+  ///   duplicate the decoder's mapping). A smuggled short range answered the
+  ///   question, so an empty medium range was stored as a confirmed, current
+  ///   value and held for six hours.
+  ///
+  /// The requested section is always PRESENT in the result, `{}` when upstream
+  /// sent nothing, so "asked and got nothing" stays distinguishable from
+  /// "never asked".
+  static Map<String, dynamic> _onlyRequestedSection(
+    Map<String, dynamic> response,
+    String sectionKey,
+  ) {
+    final trimmed = <String, dynamic>{};
+    for (final entry in response.entries) {
+      if (_forecastSections.contains(entry.key) && entry.key != sectionKey) {
+        continue;
+      }
+      trimmed[entry.key] = entry.value;
+    }
+    trimmed.putIfAbsent(sectionKey, () => <String, dynamic>{});
+    return trimmed;
   }
 
   /// Returns `true` when the given section exists but all its data arrays
@@ -378,9 +475,10 @@ class NoaaApiService implements INoaaApiService {
     }
   }
 
-  /// Attempt the unfiltered endpoint and return the full response (which
-  /// includes all sections). If the unfiltered response also has empty data
-  /// for the requested section, return it as-is (genuine no-data).
+  /// Attempt the unfiltered endpoint and return the REQUESTED SECTION of it.
+  /// If the unfiltered response also has that section empty, the empty
+  /// section is returned as-is (genuine no-data) — never silently replaced by
+  /// a sibling section that happens to carry data.
   Future<Map<String, dynamic>> _fetchWithUnfilteredFallback(
     String reachId,
     String sectionKey,
@@ -400,7 +498,7 @@ class NoaaApiService implements INoaaApiService {
         );
       }
 
-      return unfilteredData;
+      return _onlyRequestedSection(unfilteredData, sectionKey);
     } catch (e) {
       AppLogger.error('NoaaApi', 'Unfiltered fallback also failed', e);
       rethrow;
@@ -573,6 +671,22 @@ class NoaaApiService implements INoaaApiService {
     try {
       final convertedResponse = Map<String, dynamic>.from(rawResponse);
       final targetUnit = _unitService.currentFlowUnit;
+
+      // Stamp the payload with the unit it was ACTUALLY converted to.
+      //
+      // The caller used to tag the stored entry by reading the preference
+      // itself, before the await, while this conversion read it again after.
+      // A unit toggle in that window — and the favourites page flips it
+      // without cancelling in-flight reads — tagged CMS data as CFS. The
+      // decoder trusts the tag alone, so it re-converted, producing a number
+      // 35.3x too low, which was then classified against correct thresholds
+      // and made EVERY river read Normal. That is the shape of the
+      // 2026-08-30 card defect, reached by a race instead of a double
+      // conversion. In a flood app.
+      //
+      // With the stamp, the tag describes the payload by construction and
+      // no amount of toggling in between can separate them.
+      convertedResponse[kConvertedUnitKey] = targetUnit;
 
       AppLogger.debug('NoaaApi', 'Starting forecast conversion to $targetUnit');
 

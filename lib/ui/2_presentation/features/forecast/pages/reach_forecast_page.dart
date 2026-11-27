@@ -28,6 +28,7 @@ import 'package:rivr/utils/flow_format.dart';
 import 'package:rivr/utils/forecast_peak.dart';
 import 'package:rivr/utils/forecast_trend.dart';
 import 'package:rivr/ui/2_presentation/features/forecast/widgets/return_periods_sheet.dart';
+import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 import 'package:rivr/ui/2_presentation/features/map/widgets/stream_map_sheet.dart';
 import 'package:rivr/models/1_domain/shared/forecast_source.dart';
 import 'package:rivr/models/1_domain/features/forecast/reach_details_data.dart';
@@ -133,7 +134,25 @@ class _ReachForecastPageState extends State<ReachForecastPage> {
   /// gone at 6 s. A field the rebuild reads cannot be wiped by the rebuild.
   String? _placeLabel;
 
+  /// The geocoded CITY for a GEOGLOWS reach, held separately from
+  /// [_placeLabel] because it feeds the reach's NAME rather than its subtitle,
+  /// and separately from `_details` for the same reason the label is: a later
+  /// rebuild must not wipe it.
+  String? _geoCity;
+
   bool get _isGeoglows => widget.source.isGeoglows;
+
+  /// The name to show when no upstream name is known, from whatever has
+  /// resolved SO FAR.
+  ///
+  /// There is one of these rather than a literal at each site because the name
+  /// is now built at three different moments — before the forecast, when the
+  /// geocode lands, and when the forecast lands — and a literal at any one of
+  /// them silently reverts the other two. That is the round-14 defect
+  /// (`publish()` wiping an on-screen label) in a different costume.
+  String get _fallbackName => (_geoCity?.isNotEmpty ?? false)
+      ? 'Stream near $_geoCity'
+      : 'Stream ${widget.reachId}';
 
   /// Resolved in initState, NOT inside `_load()`.
   ///
@@ -401,17 +420,22 @@ class _ReachForecastPageState extends State<ReachForecastPage> {
       final city = geo['city'];
       final country = geo['country'];
       if (city == null || city.isEmpty) return;
+      final label = [city, country]
+          .where((s) => s != null && s.isNotEmpty)
+          .join(', ');
       final current = _details;
-      // Defensive: publish()/the GEOGLOWS setState always assign _details
-      // before this callback can run, so the null case is undrivable. Labelled
-      // per the ADR.
-      if (current == null) return;
       setState(() {
+        // The fields first, and unconditionally. This callback now normally
+        // runs BEFORE the forecast lands, so `_details` is usually still null
+        // here — the old early return on that case would have thrown the
+        // geocode away entirely. `_fallbackName` and the forecast's own
+        // setState read these back.
+        _geoCity = city;
+        _placeLabel = label;
+        if (current == null) return;
         _details = ReachDetailsData(
-          riverName: 'Stream near $city',
-          formattedLocation: [city, country]
-              .where((s) => s != null && s.isNotEmpty)
-              .join(', '),
+          riverName: _fallbackName,
+          formattedLocation: label,
           currentFlow: current.currentFlow,
           returnPeriods: current.returnPeriods,
         );
@@ -423,6 +447,13 @@ class _ReachForecastPageState extends State<ReachForecastPage> {
     // From initState — see the field declarations.
     final unitService = _unitService;
     final repo = _repo;
+
+    // STARTED FIRST, not after the forecast lands. It needs only lat/lon,
+    // which are already in hand, and it resolves in ~0.1 s against a forecast
+    // read measured at ~22 s — so running it first is what lets the header
+    // show a real place name for the whole wait instead of a reach id that
+    // changes at the end of it.
+    _fillGeoglowsPlaceLabel(widget.lat, widget.lon);
     ({
       ReachDetailsData details,
       Map<int, double>? returnPeriods,
@@ -446,8 +477,11 @@ class _ReachForecastPageState extends State<ReachForecastPage> {
       // bounded only by AppConfig.httpTimeout gated the entire page render.
       // That is the same defect fixed on the sheet and on the NWM path; review
       // found it still live on this branch. It is now filled afterwards.
-      final riverName = 'Stream ${widget.reachId}';
-      const location = '';
+      // From whatever the geocode has resolved by now, NOT a literal: it
+      // normally lands first, and a literal here would wipe the name and the
+      // subtitle already on screen.
+      final riverName = _fallbackName;
+      final location = _placeLabel ?? '';
 
       // Forecast, not retrospective: keep only from the current reading onward.
       // GEOGLOWS series start at the model-init time (often earlier today);
@@ -501,15 +535,35 @@ class _ReachForecastPageState extends State<ReachForecastPage> {
       // showed a blank gauge and said nothing about why.
       _flowSettled = true;
     });
-
-    _fillGeoglowsPlaceLabel(widget.lat, widget.lon);
   }
 
   int get _categoryIndex => FlowClassification.indexFor(_details?.currentFlow, _returnPeriods);
 
+  /// The blank-while-loading fallback is for the NWM path ONLY, where a real
+  /// upstream river name is on its way and flashing an id-based placeholder
+  /// first would be a visible flip from one name to another.
+  ///
+  /// A GEOGLOWS reach has no upstream name to wait for, so withholding its
+  /// fallback bought nothing and left the title blank for the whole ~22 s cold
+  /// wait (ADR 0017: cold p50 22.47 s, n=45).
+  ///
+  /// **This is deliberately NOT claimed to be the final name.** An independent
+  /// review killed the first version of this, which said it was: the geocode
+  /// turns `Stream 210230337` into `Stream near Provo`, so showing the id
+  /// early created a flip 22 seconds in — precisely the thing the paragraph
+  /// above gives as the reason not to do this on the NWM path. The geocode is
+  /// now started BEFORE the forecast instead, so the flip happens in the first
+  /// few hundred milliseconds and the name the user reads during the wait is
+  /// the real one. See [_fallbackName] and [_fillGeoglowsPlaceLabel].
   String get _river =>
-      _details?.riverName ?? (_loading ? '' : 'Stream ${widget.reachId}');
-  String get _location => _details?.formattedLocation ?? '';
+      _details?.riverName ?? ((_loading && !_isGeoglows) ? '' : _fallbackName);
+  /// Falls back to [_placeLabel] for the same reason [_river] falls back to
+  /// [_fallbackName]: the geocode now resolves BEFORE the forecast, so during
+  /// a long global load the place is known while `_details` is still null.
+  /// Reading only `_details` here showed the river's name with no location
+  /// under it for the whole wait, which review caught as an asymmetry between
+  /// the two halves of the same header.
+  String get _location => _details?.formattedLocation ?? _placeLabel ?? '';
 
   /// Number of distinct local calendar days covered by a series.
   int? _daySpan(ForecastSeries? s) {
@@ -694,7 +748,34 @@ class _ReachForecastPageState extends State<ReachForecastPage> {
       );
     }
     if (view == LoadViewState.loading) {
-      return const _ForecastSkeleton();
+      // The NWM path paints its three products independently as each lands, so
+      // its skeleton is short-lived and needs no explanation. A cold global
+      // river is the measured ~26 s case, and the notice names that cause in
+      // the user's terms, so it is scoped here rather than shown to everyone.
+      if (!_isGeoglows) return const _ForecastSkeleton();
+      // The notice goes ABOVE the skeleton. Below it, review measured the
+      // elapsed counter landing within ~20 px of the fold on a 375x667 phone
+      // (474 px of skeleton against ~593 px of viewport under the header), and
+      // off-screen entirely at any larger-text setting — so the one element
+      // that distinguishes "slow" from "hung" was the first thing to be
+      // clipped. Above, it cannot be pushed anywhere.
+      //
+      // Scrollable because the pair is taller than the viewport on that phone,
+      // so the skeleton is what scrolls out of view rather than the message.
+      return const SingleChildScrollView(
+        child: Column(
+          children: [
+            // The wording is a shared constant on purpose: the map sheet
+            // shows the same sentence, and two literal copies drifted apart
+            // the moment the second one was written.
+            SlowLoadNotice(
+              headline: SlowLoadNotice.geoglowsHeadline,
+              explanation: SlowLoadNotice.geoglowsExplanation,
+            ),
+            _ForecastSkeleton(),
+          ],
+        ),
+      );
     }
 
     // The ReachDataProvider is a shared singleton, so guard against a stale

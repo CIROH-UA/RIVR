@@ -37,27 +37,41 @@ class _FakeNoaa implements INoaaApiService {
     // section — the shape the unfiltered fallback actually returns. Round 6
     // proved a single-section fake structurally blind to the extraction
     // stamping mediumRange with shortRange's run.
+    //
+    // Each section carries ONE point. It used to carry none, which is not a
+    // response NOAA ever sends successfully: a section with a referenceTime
+    // and zero points is the failure mode `_requireUsableSeries` now
+    // refuses, added 2026-11-09 because storing it made a reach show
+    // "No data" while the app claimed that was current. The point is inert
+    // here — every assertion below is about which endpoint was called and
+    // which referenceTime was recorded, and neither reads it.
     return {
       'reach': {'reachId': reachId},
       'shortRange': {
         'series': {
           'referenceTime': '2026-08-23T12:00:00',
           'units': 'ft³/s',
-          'data': <dynamic>[],
+          'data': <dynamic>[
+            {'validTime': '2026-08-23T13:00:00Z', 'flow': 100.0},
+          ],
         },
       },
       'mediumRange': {
         'member1': {
           'referenceTime': '2026-08-23T06:00:00',
           'units': 'ft³/s',
-          'data': <dynamic>[],
+          'data': <dynamic>[
+            {'validTime': '2026-08-23T13:00:00Z', 'flow': 100.0},
+          ],
         },
       },
       'longRange': {
         'member1': {
           'referenceTime': '2026-08-23T00:00:00',
           'units': 'ft³/s',
-          'data': <dynamic>[],
+          'data': <dynamic>[
+            {'validTime': '2026-08-23T13:00:00Z', 'flow': 100.0},
+          ],
         },
       },
     };
@@ -482,12 +496,12 @@ void main() {
       expect(geoglows.supportedProducts, {ForecastProduct.geoglowsForecast});
     });
 
-    // GEOGLOWS stamps its run 00Z but PUBLISHES at 10:15-10:30 UTC — measured
+    // GEOGLOWS stamps its run 00Z but PUBLISHES at 09:39-10:09 UTC, measured
     // from S3 Last-Modified on two consecutive days, and the reason the flood
     // builder is scheduled at 11:00. This window used to run to the next
     // MIDNIGHT, conflating the two: a device fetching at 00:20 held the
     // previous day's run for another 24 hours while a newer one had existed
-    // since 10:15. Nothing surfaced it until Phase 7's run-age check started
+    // since mid-morning. Nothing surfaced it until Phase 7's run-age check started
     // warning, correctly, for about six hours a day on the live path.
     group('validUntil follows PUBLICATION, not the run stamp', () {
       test('after publication, waits for tomorrow\'s', () {
