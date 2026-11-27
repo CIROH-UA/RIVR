@@ -1303,13 +1303,42 @@ void main() {
     });
 
     testWidgets('a US river is never renamed from the geocode', (t) async {
-      final geo = _FakeGeocoder(city: 'Ndjamena');
+      final geo = _FakeGeocoder(city: 'Ndjamena', country: 'Chad');
       _register(_RecordingRepo(), geocoder: geo);
       await t.pumpWidget(
           _wrap(ReachDetailsBottomSheet(selectedReach: _reach())));
       await _settle(t);
       expect(find.text('White River'), findsOneWidget);
       expect(find.textContaining('Stream near'), findsNothing);
+      // The US path labels itself "City, ST" via placeLabel. Review showed a
+      // GEOGLOWS-style geocode leaking onto this path would race it and
+      // overwrite the label with "City, Country" while the header stayed
+      // right, so the label is pinned too.
+      expect(geo.reverseCalls, 0);
+      final actions =
+          t.widget<ReachActionButtons>(find.byType(ReachActionButtons));
+      expect(actions.formattedLocation, 'Provo, UT');
+    });
+
+    testWidgets('Retry does not look the place up again', (t) async {
+      final geo = _FakeGeocoder(city: 'Ndjamena', country: 'Chad');
+      final repo =
+          _RecordingRepo(failures: {ForecastProduct.geoglowsForecast});
+      _register(repo, geocoder: geo);
+      await t.pumpWidget(
+          _wrap(ReachDetailsBottomSheet(selectedReach: _geoglowsReach())));
+      await _settle(t);
+      expect(find.text('Retry'), findsOneWidget);
+      expect(geo.reverseCalls, 1);
+
+      repo.failures = {};
+      await t.tap(find.text('Retry'));
+      await _settle(t);
+
+      expect(geo.reverseCalls, 1,
+          reason: 'the river has not moved; a Retry re-fetches the forecast, '
+              'not the place');
+      expect(find.text('Stream near Ndjamena'), findsOneWidget);
     });
 
     testWidgets('the close button stays visible for the whole wait',

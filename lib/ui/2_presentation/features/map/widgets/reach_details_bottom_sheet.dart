@@ -782,9 +782,10 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     final unitService = _unitService;
 
     // STARTED FIRST, before the forecast read. It needs only the tap
-    // coordinates and answers in a moment, against a forecast measured at
-    // p50 22.47 s cold (ADR 0017, n=45), so the place is on screen for the
-    // whole wait. Once per sheet: a Retry re-runs this method and the place
+    // coordinates, against a forecast measured at p50 22.47 s cold (ADR 0017,
+    // n=45). The geocode's own latency is NOT measured; the claim is only
+    // that it no longer waits behind the forecast, so the place appears as
+    // soon as the geocoder answers rather than after the whole wait. Once per sheet: a Retry re-runs this method and the place
     // has not moved.
     if (_geoCity == null) {
       _fillGeoglowsPlaceLabel(
