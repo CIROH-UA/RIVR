@@ -119,6 +119,12 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
   // Essential data
   String? _riverName;
   String? _formattedLocation;
+
+  /// The geocoded CITY for a GEOGLOWS reach. It names the stream in the header
+  /// ("Stream near Provo") and nowhere else: it is deliberately not written
+  /// into [_riverName], which is handed on to favourites as if it were a real
+  /// river name. Mirrors `_geoCity` on the forecast page.
+  String? _geoCity;
   double? _currentFlow;
   String? _flowCategory;
   double? _latitude;
@@ -325,6 +331,10 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     final loaded = _riverName;
     if (loaded != null && loaded.isNotEmpty) return loaded;
     if (_isLoadingName && !_isGlobalRiver) return '';
+    final city = _geoCity;
+    if (_isGlobalRiver && city != null && city.isNotEmpty) {
+      return 'Stream near $city';
+    }
     return widget.selectedReach.displayName;
   }
 
@@ -737,6 +747,32 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
 
 
 
+  /// GEOGLOWS streams are unnamed, so the geocode supplies the header's place
+  /// ("Stream near {city}") and the location handed to share. Best-effort: a
+  /// failure or an empty answer leaves `Stream <id>`, which is still true.
+  ///
+  /// The catch covers the geocode only, for the reason given on
+  /// [_fillPlaceLabel].
+  void _fillGeoglowsPlaceLabel(double lat, double lon) {
+    unawaited(_geocoder
+        .reverseGeocode(lat, lon)
+        .catchError((Object e) {
+      AppLogger.debug('ReachDetailsSheet', 'GEOGLOWS place unavailable: $e');
+      return <String, String?>{};
+    }).then((geo) {
+      if (!mounted) return;
+      final city = geo['city'];
+      if (city == null || city.isEmpty) return;
+      final label = [city, geo['country']]
+          .where((s) => s != null && s.isNotEmpty)
+          .join(', ');
+      setState(() {
+        _geoCity = city;
+        _formattedLocation = label;
+      });
+    }));
+  }
+
   /// GEOGLOWS reach preview: current flow from the proxy (median of the latest
   /// forecast). GEOGLOWS streams are unnamed, so displayName falls back to
   /// `Stream <id>`. Flood classification for GEOGLOWS is not wired yet.
@@ -744,6 +780,18 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     // From initState — see the field declarations.
     final repo = _repo;
     final unitService = _unitService;
+
+    // STARTED FIRST, before the forecast read. It needs only the tap
+    // coordinates and answers in a moment, against a forecast measured at
+    // p50 22.47 s cold (ADR 0017, n=45), so the place is on screen for the
+    // whole wait. Once per sheet: a Retry re-runs this method and the place
+    // has not moved.
+    if (_geoCity == null) {
+      _fillGeoglowsPlaceLabel(
+        widget.selectedReach.latitude,
+        widget.selectedReach.longitude,
+      );
+    }
     GeoglowsForecast? forecast;
     try {
       final entry = await repo.read(
@@ -777,7 +825,8 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     final fc = forecast;
     setState(() {
       _riverName = null;
-      _formattedLocation = '';
+      // _formattedLocation is NOT touched here. It used to be reset to '',
+      // which threw away the place the geocode had already put on screen.
       _currentFlow = fc.currentMedian;
       // GEOGLOWS return periods (Gumbel) come in the model's unit, same as
       // currentMedian — classify through the one app-wide ladder instead of

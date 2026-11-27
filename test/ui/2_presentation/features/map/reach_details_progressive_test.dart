@@ -45,15 +45,30 @@ import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 /// Also stops widget tests making live Mapbox calls, which review found them
 /// doing twice per run.
 class _FakeGeocoder implements IGeocodingService {
-  _FakeGeocoder({this.label = 'Provo, UT', this.delay});
+  _FakeGeocoder({
+    this.label = 'Provo, UT',
+    this.delay,
+    this.city = 'Provo',
+    this.country = 'US',
+    this.reverseDelay,
+  });
   final String? label;
   final Duration? delay;
+
+  /// What [reverseGeocode] answers, and how long it takes. The GEOGLOWS
+  /// branch names an unnamed stream from this ("Stream near Provo").
+  final String? city;
+  final String? country;
+  final Duration? reverseDelay;
   int calls = 0;
+  int reverseCalls = 0;
 
   @override
   Future<Map<String, String?>> reverseGeocode(double lat, double lon) async {
     calls++;
-    return {'city': 'Provo', 'state': 'UT', 'country': 'US'};
+    reverseCalls++;
+    if (reverseDelay != null) await Future<void>.delayed(reverseDelay!);
+    return {'city': city, 'state': 'UT', 'country': country};
   }
 
   @override
@@ -62,6 +77,15 @@ class _FakeGeocoder implements IGeocodingService {
     if (delay != null) await Future<void>.delayed(delay!);
     return label;
   }
+}
+
+class _ThrowingGeocoder implements IGeocodingService {
+  @override
+  Future<Map<String, String?>> reverseGeocode(double lat, double lon) =>
+      Future.error(StateError('geocoder down'));
+  @override
+  Future<String?> placeLabel(double? lat, double? lon) =>
+      Future.error(StateError('geocoder down'));
 }
 
 class _StubUnit implements IFlowUnitPreferenceService {
@@ -293,7 +317,7 @@ SelectedReach _reach() => SelectedReach(
       selectedAt: DateTime.utc(2026, 8, 22, 12),
     );
 
-void _register(_RecordingRepo repo, {_FakeGeocoder? geocoder}) {
+void _register(_RecordingRepo repo, {IGeocodingService? geocoder}) {
   final sl = GetIt.instance;
   sl.registerSingleton<IRiverDataRepository>(repo);
   sl.registerSingleton<IFlowUnitPreferenceService>(_StubUnit());
@@ -1146,7 +1170,10 @@ void main() {
 
     testWidgets('the stream name is on screen before anything lands',
         (t) async {
-      _register(hung());
+      // Geocode held too, so this is the frame before ANY answer: the id
+      // name is what stands in until the place is known.
+      _register(hung(),
+          geocoder: _FakeGeocoder(reverseDelay: const Duration(seconds: 1)));
       await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
         selectedReach: _geoglowsReach(),
         onViewForecast: () {},
@@ -1156,6 +1183,133 @@ void main() {
       // The id-derived name needs no network, so there is no reason to hide it.
       expect(find.text('Stream 760021642'), findsOneWidget);
       await t.pump(const Duration(seconds: 60));
+    });
+
+    // The plan for this work promised "the river name AND LOCATION
+    // immediately". The forecast page delivered it ("Stream near Provo" for
+    // the whole wait); the sheet, which is what a map tap actually opens,
+    // never geocoded a global river at all and then blanked the location when
+    // the forecast landed. These pin the sheet to the same behaviour.
+    testWidgets('a global river is named after its place during the wait',
+        (t) async {
+      final geo = _FakeGeocoder(city: 'Ndjamena', country: 'Chad');
+      _register(hung(), geocoder: geo);
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('Stream near Ndjamena'), findsOneWidget,
+          reason: 'the geocode needs only the tap coordinates, so the place '
+              'is known within a moment while the forecast takes ~22 s');
+      expect(find.textContaining('GEOGLOWS'), findsNothing,
+          reason: 'and this is still before the waiting notice threshold');
+      final actions =
+          t.widget<ReachActionButtons>(find.byType(ReachActionButtons));
+      expect(actions.formattedLocation, 'Ndjamena, Chad');
+      expect(actions.riverName, isNull,
+          reason: 'mid-wait is when a user taps Add to favourites; the '
+              'place-derived name must not be saved as the river name');
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('the place survives the forecast landing', (t) async {
+      final geo = _FakeGeocoder(city: 'Ndjamena', country: 'Chad');
+      _register(
+          _RecordingRepo(delays: {
+            ForecastProduct.geoglowsForecast: const Duration(seconds: 5),
+          }),
+          geocoder: geo);
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump(const Duration(seconds: 6));
+      await _settle(t);
+
+      expect(find.text('Stream near Ndjamena'), findsOneWidget,
+          reason: 'the forecast landing used to reset the location to an '
+              'empty string');
+      final actions =
+          t.widget<ReachActionButtons>(find.byType(ReachActionButtons));
+      expect(actions.formattedLocation, 'Ndjamena, Chad');
+      expect(actions.riverName, isNull,
+          reason: 'the place-derived name is display only; it must not be '
+              'handed on as if it were a real river name');
+    });
+
+    testWidgets('an empty city is treated as no city', (t) async {
+      _register(hung(), geocoder: _FakeGeocoder(city: ''));
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump(const Duration(milliseconds: 200));
+      expect(find.text('Stream 760021642'), findsOneWidget);
+      expect(find.textContaining('Stream near'), findsNothing);
+      // Same rule as the forecast page: no city, no place label at all, so
+      // the two screens never disagree about where a river is.
+      final actions =
+          t.widget<ReachActionButtons>(find.byType(ReachActionButtons));
+      expect(actions.formattedLocation, isNull);
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('a geocode that finds no city keeps the id name', (t) async {
+      final geo = _FakeGeocoder(city: null);
+      _register(hung(), geocoder: geo);
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('Stream 760021642'), findsOneWidget);
+      expect(geo.reverseCalls, 1);
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('a geocode that throws keeps the id name and the wait',
+        (t) async {
+      _register(hung(), geocoder: _ThrowingGeocoder());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump(const Duration(milliseconds: 200));
+      expect(find.text('Stream 760021642'), findsOneWidget);
+      await t.pump(const Duration(seconds: 3));
+      expect(find.textContaining('GEOGLOWS'), findsOneWidget,
+          reason: 'a failed decoration must not disturb the waiting notice');
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('closing the sheet before the place lands is safe',
+        (t) async {
+      _register(hung(),
+          geocoder: _FakeGeocoder(reverseDelay: const Duration(seconds: 1)));
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump(const Duration(milliseconds: 100));
+      await t.pumpWidget(_wrap(const SizedBox()));
+      await t.pump(const Duration(seconds: 2));
+      expect(t.takeException(), isNull,
+          reason: 'the geocode answering after dispose must not setState');
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('a US river is never renamed from the geocode', (t) async {
+      final geo = _FakeGeocoder(city: 'Ndjamena');
+      _register(_RecordingRepo(), geocoder: geo);
+      await t.pumpWidget(
+          _wrap(ReachDetailsBottomSheet(selectedReach: _reach())));
+      await _settle(t);
+      expect(find.text('White River'), findsOneWidget);
+      expect(find.textContaining('Stream near'), findsNothing);
     });
 
     testWidgets('the close button stays visible for the whole wait',
