@@ -28,6 +28,10 @@ environment:
 # the latest version available on pub.dev. To see which dependencies have newer
 # versions available, run `flutter pub outdated`.
 dependencies:
+  # Used by SlowLoadNotice so elapsed time comes from a clock rather than
+  # from counting timer ticks, which drift. Already present transitively; made
+  # direct because lib/ imports it.
+  clock: ^1.1.2
   flutter:
     sdk: flutter
 
