@@ -247,3 +247,81 @@ it shares helpers with live code and is not a clean cut.
 kills. There were three, all on 2026-11-03, so absence of new ones is weak
 evidence for a while. The sibling function has run this way for months.
 
+
+## 2026-11-27 — alert noise: one alert was lying, two were right
+
+Jerson reported a flooded inbox. Three Google Cloud alerts and the GitHub CI
+failure mail. All four are addressed; the causes were unrelated.
+
+### P4a "storeRefreshHourly stopped running" — FALSE, now fixed
+
+The function had run every hour without a miss. The alert was wrong.
+
+`conditionAbsent` was configured with no `crossSeriesReducer`, so Monitoring
+evaluated **each metric series separately**, and
+`cloudfunctions.googleapis.com/function/execution_count` carries a `status`
+label. A single timeout creates a `status=timeout` series; three hours later
+that series is absent and the policy announces the whole function has
+stopped.
+
+⏱ MEASURED 2026-11-27 · n=24 hourly points over 24 h · Monitoring API
+`timeSeries`, filter on `function_name="storeRefreshHourly"`:
+
+| Aggregation | Series | Hourly points in 24 h |
+|---|---|---|
+| as configured (per series) | 2 — `status=ok` and `status=timeout` | 22 and 2, each with gaps |
+| with `REDUCE_SUM` grouped by `function_name` | 1 | **24 of 24, no gaps** |
+
+**Changed in the Monitoring console API, not in code:** both
+`P4a storeRefreshHourly stopped running` and
+`P4b probePublishCadence stopped running` now set
+`crossSeriesReducer: REDUCE_SUM` with
+`groupByFields: ["resource.label.function_name"]`. They were the only two
+`conditionAbsent` policies in the project, and both had the flaw.
+
+A full backup of all 13 policies as they were before the edit is in the
+session scratch directory; the edit is two fields and is reversible by hand
+from the table above.
+
+### A real finding the broken alert was hiding
+
+`storeRefreshHourly` **timed out twice in 24 hours** (09:29 and 20:29 UTC
+series points under `status=timeout`). Nothing flagged it, because the alert
+that should have was the one crying wolf every day. Not investigated yet.
+
+### P3 "store run wrote nothing" — TRUE but expected, now retuned in code
+
+Deployed `d30f4e3` with `make deploy-functions`. All 14 TypeScript functions
+updated successfully; `storeHealth` returns `{"status":"healthy"}` after the
+deploy and the project still lists 20 functions.
+
+The alert was correct: those runs really did write nothing. The reason is
+NOAA declining to serve medium and long range, measured in the logs today at
+88 of 88 planned writes failed (08:05 UTC) and 152 of 176 (07:06), every one
+of them a "200 with no mediumRange section after 6 attempts" followed by the
+breaker's shut-window skip. ADR 0018 puts that data at ~35% availability.
+
+The run report now carries `upstreamDeclined` and `storeRefreshHourly` logs
+at WARNING when every failure is explained that way, ERROR otherwise. The
+`store_wrote_nothing` log metric keys on severity ERROR, so the alert
+narrows with **no change to the metric or the policy** — worth noting
+because it means reverting the code reverts the alert.
+
+One unexplained failure among eighty-seven declined ones still pages.
+
+### P1 "store product expired" — TRUE, not addressed
+
+15 `mediumRange` documents past their hold cap, which is the same NOAA
+reality one step later. Left alone deliberately: it is a real statement
+about real data, and silencing it would hide the thing we actually want to
+know if it spreads to `currentFlow` or `shortRange`. Noted: the 08:05 entry
+already listed `currentFlow` and `shortRange` for two reaches
+(`10376596`, `24279026`), which is worth a look on its own.
+
+### CI failure mail — unrelated, fixed separately
+
+Merged `1446d4f`. CI used `channel: stable`, stable moved to Flutter 3.50.1,
+and that version's Gradle plugin refuses any Gradle below 9.3.1 while this
+project is on 8.14.3. Every push failed the Android job. CI is now pinned to
+3.47.1, the version development builds with; the first run after the pin was
+green on both jobs.
