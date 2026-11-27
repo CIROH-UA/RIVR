@@ -1310,3 +1310,65 @@ past, which would make a re-enabled TTL delete each sample on write.
 single reach it samples today (`9962444`, Dead River, eastern Georgia), so
 the availability figure is not one reach generalised to a service.
 
+
+---
+
+## Honest waiting on a cold global river (2026-11-27)
+
+A global river takes about 22 seconds to load and the forecast page showed a
+shimmer skeleton and a **blank title** for all of it, so it read as broken
+rather than slow. This is the client half of ADR 0017, which that document
+says was never measured. No server change, no cost change.
+
+**What the page does now.** The geocode runs BEFORE the forecast read instead
+of after it, so the header shows `Stream near <city>` for the whole wait
+rather than nothing. After 3 seconds a notice appears naming the cause and
+counting the seconds elapsed. It is scoped to GEOGLOWS; the NWM path paints
+its three products independently and needs no explanation.
+
+**No progress bar**, because `_loadGeoglows` awaits exactly one thing. There
+are no real steps, so anything step-like would be invented.
+
+**The independent review returned DO NOT SHIP, and it was right on every
+count.** Five findings, all confirmed before acting on them:
+
+1. **Two suite-wide survivors.** An unconditional title fallback deleted the
+   whole NWM/GEOGLOWS distinction and left 350 UI tests green; so did
+   dropping the skeleton out of the restructured loading branch. Both now
+   have controls.
+2. **The change created the flip its own comment forbade.** The comment
+   called `Stream <id>` "the final value arriving early". It is not:
+   `_fillGeoglowsPlaceLabel` replaces it with `Stream near <city>`, so the
+   first version moved the name change to the END of a 22-second wait. That
+   is why the geocode now runs first.
+3. **The measurement was the same error ADR 0017 exists to correct.** I
+   justified the threshold with "warm = 0.10-0.13 s", which was four calls
+   for the SAME river and therefore measured the proxy's per-river
+   in-process cache. ADR 0017 has a section titled "It is NOT mainly cold
+   start — I got this wrong first" about precisely that, against precisely
+   that function. The 26.2 s cold figure was n=1 and in no document. Both
+   are now in the ADR's Disproven list, and the threshold is written down as
+   a judgement rather than a derivation.
+4. **The copy promised a ceiling the app blows past.** "The first one can
+   take up to 30 seconds" was wrong in both halves: a river the proxy has
+   not fetched costs 8 s even warm, so it is not only the first, and 2 of
+   the 10 real app requests in the log exceeded 30 s with a max of 34.04 s.
+5. **The counter sat below the fold.** About 20 px above it on a 375x667
+   device and off-screen at larger text settings, which clips the one
+   element that distinguishes slow from hung. The notice renders above the
+   skeleton now.
+
+**Break-it review: 19 mutations, all killed.** Two needed the tests
+strengthened before they died: raising the threshold from 3 to 4 (the test
+checked silence at 1 s and visibility at 4 s, so it could not see the
+boundary; both sides are pinned at the exact second now), and reverting the
+subtitle to a literal, which wipes a label the geocode has already put on
+screen. Four more came from the review's findings. A control that the
+GEOGLOWS skeleton still renders, and that the NWM title stays blank, are
+both new.
+
+**One process failure worth recording.** The reviewer was handed
+`git diff development...HEAD` on uncommitted work, so the first thing it had
+to report was that the diff was empty. Commit before requesting a review.
+
+1,530 tests, analyze clean.

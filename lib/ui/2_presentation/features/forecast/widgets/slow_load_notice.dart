@@ -1,0 +1,141 @@
+import 'dart:async';
+import 'package:flutter/cupertino.dart';
+
+/// Says WHY a load is taking a long time, and only once it actually is.
+///
+/// ## Why this exists
+///
+/// A global river load is slow enough to read as broken. ADR 0017 segmented
+/// 30 days of proxy logs into three bands, and the one that matters is the
+/// first:
+///
+/// | band | n | p50 |
+/// |---|---|---|
+/// | cold container | 45 | **22.47 s** |
+/// | warm container, river it has not fetched before | 86 | 7.99 s |
+/// | in-process cache hit for the same river | 108 | ~0.00 s |
+///
+/// and of the ten requests in that log that came from the real app, the median
+/// was 24.0 s and **every one of them was in the cold band**, because the proxy
+/// runs at `min_instances=0`. For that whole time this page showed a shimmer
+/// skeleton and a blank title.
+///
+/// ## Why it is delayed rather than shown immediately
+///
+/// So that the fast case stays silent. A notice flashing for a moment on a
+/// load that was about to finish is worse than the silence it replaces, so
+/// nothing renders until [showAfterSeconds] have passed.
+///
+/// **The threshold is a judgement, not a measurement**, and the first version
+/// of this file claimed otherwise. It justified 3 seconds with a "warm path"
+/// of 0.10-0.13 s and said the gap was three orders of magnitude, which an
+/// independent review refuted: those samples were the SAME river fetched
+/// repeatedly, so they measured the per-river in-process cache. ADR 0017's
+/// section "It is NOT mainly cold start — I got this wrong first" is about
+/// that exact error, made against that exact function. The real distribution
+/// is the table above, and its middle band sits at 8 s, well past any
+/// threshold worth setting. What 3 seconds buys is therefore narrow and worth
+/// stating plainly: it keeps the notice off a load the repository cache or a
+/// cache hit answers at once, and it shows it on every load that is genuinely
+/// waiting on the network, which is almost all of them.
+///
+/// ## Why it counts seconds instead of showing progress
+///
+/// The load it covers awaits exactly ONE thing, so there are no steps to
+/// narrate and any progress bar would be invented. The elapsed count is the
+/// one honest thing on offer, and over a 22-second wait it is the difference
+/// between "slow" and "hung".
+class SlowLoadNotice extends StatefulWidget {
+  const SlowLoadNotice({
+    super.key,
+    required this.headline,
+    required this.explanation,
+  });
+
+  /// One line naming what is being fetched.
+  final String headline;
+
+  /// One sentence giving the real cause, in the user's terms.
+  final String explanation;
+
+  /// How long a wait has to be before it is worth explaining.
+  static const int showAfterSeconds = 3;
+
+  @override
+  State<SlowLoadNotice> createState() => _SlowLoadNoticeState();
+}
+
+class _SlowLoadNoticeState extends State<SlowLoadNotice> {
+  /// Seconds this NOTICE has been mounted, which is not quite the same as how
+  /// long the user has been waiting: a retry rebuilds the notice and the count
+  /// restarts at zero while their wait continues. Called out because the first
+  /// version of this comment claimed the stronger thing.
+  ///
+  /// Counted in ticks rather than read off a clock. A tick count is exactly
+  /// what is rendered, so there is no rounding between what the timer knows
+  /// and what the screen says, and a widget test can pin the number.
+  int _seconds = 0;
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      setState(() => _seconds++);
+    });
+  }
+
+  @override
+  void dispose() {
+    // The one thing holding this widget to its timer. There is deliberately no
+    // `mounted` check in the callback above: a periodic timer never completes
+    // on its own, so a redundant guard there would only turn a loud
+    // setState-after-dispose into a silent leak, and leaving the cancel as the
+    // single mechanism keeps it falsifiable by the dispose test.
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_seconds < SlowLoadNotice.showAfterSeconds) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(32, 12, 32, 28),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            widget.headline,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: CupertinoColors.label.resolveFrom(context),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            widget.explanation,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.35,
+              color: CupertinoColors.secondaryLabel.resolveFrom(context),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            '${_seconds}s',
+            style: TextStyle(
+              fontSize: 13,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: CupertinoColors.tertiaryLabel.resolveFrom(context),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

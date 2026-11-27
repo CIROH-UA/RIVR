@@ -312,6 +312,71 @@ the data.
 from testing one river three times. Corrected in finding 3 above: a warm
 instance is still 9-17 s for a river it has not seen.
 
+**"A cold request is 26.2 s and a warm one is 0.10-0.13 s, three orders of
+magnitude apart."** Mine, 2026-11-27, and **it is the same mistake as the
+entry above, made against the same function three weeks later.** The warm
+samples were four consecutive calls for one river, so they measured the
+proxy's per-river `lru_cache`, which is band C below and not a warm path in
+any user-facing sense. The cold figure was n=1 and appears in no document.
+Caught by an independent break-it review before it justified anything, and
+recorded here because the near-identical first entry did not stop it.
+
+The bands that should be quoted instead, from this document's own 30-day log
+segmentation:
+
+| band | n | p50 |
+|---|---|---|
+| cold container | 45 | **22.47 s** |
+| warm container, river not fetched before | 86 | 7.99 s |
+| in-process cache hit, same river | 108 | ~0.00 s |
+
+and of the ten requests in that log that came from the real app, the median
+was 24.0 s with a max of 34.04 s, **every one of them in the cold band**,
+because the proxy runs at `min_instances=0`.
+
+**"The page can show the reach id as its name during the wait, because that
+is the final value arriving early."** Mine, 2026-11-27. False:
+`_fillGeoglowsPlaceLabel` replaces it with `Stream near <city>`, so showing
+the id early moved the name change to the END of a 22-second wait, which is
+the visible flip the design was trying to avoid. Fixed by starting the
+geocode BEFORE the forecast read rather than after it, so the real place name
+is on screen for the wait instead of the id.
+
+---
+
+## Client-side change, 2026-11-27 — honest waiting
+
+The server remainder is unchanged; this addresses only what the page shows
+while it waits, which this document's audit flagged as never measured
+("the client half was never measured at all ... the proxy's 8-10 s is a
+**blank page**").
+
+Three things, all in the app, no server or cost change:
+
+1. **The geocode runs first, not last.** It needs only lat/lon, resolves in
+   about 0.1 s, and now fills the header while the forecast is still in
+   flight. A global reach therefore reads `Stream near Provo` for the whole
+   wait instead of a blank title followed by a name change at the end.
+2. **A notice after 3 seconds**, naming the cause and counting the seconds
+   elapsed. Scoped to GEOGLOWS; the NWM path paints its three products
+   independently and does not need it.
+3. **No progress bar.** `_loadGeoglows` awaits exactly one thing, so there
+   are no real steps to show and anything step-like would be invented.
+
+**The 3-second threshold is a judgement, not a measurement**, and is written
+down as one. Given the bands above, nothing picks 3 over 2 or 5: what it
+buys is keeping the notice off a load the device's own repository cache
+answers at once, while showing it on every load that is genuinely waiting on
+the network, which is nearly all of them.
+
+Nineteen mutations were run against it, all killed. Five of those were found
+only by an independent reviewer, and two of those five were suite-wide
+survivors: an unconditional title fallback that deleted the NWM/GEOGLOWS
+distinction, and dropping the skeleton out of the restructured loading
+branch. The elapsed counter also sat about 20 px above the fold on a 375x667
+device and off-screen at larger text settings, so the notice is rendered
+above the skeleton rather than below it.
+
 ---
 
 ## Options, with what each would actually buy
