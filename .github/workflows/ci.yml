@@ -16,8 +16,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # PINNED, not `channel: stable`. Tracking stable meant CI silently
+      # changed toolchain under the repo, and on 2026-11-27 it broke: stable
+      # moved to Flutter 3.50.1, whose Gradle plugin refuses any Gradle below
+      # 9.3.1, and this project is on 8.14.3. Every push failed the Android
+      # job and mailed a failure, while `flutter build apk --debug` passed
+      # locally on 3.47.1 — so CI was reporting on a toolchain nobody builds
+      # or ships with.
+      #
+      # The version here is the one development actually uses. Raise it
+      # deliberately, together with the Gradle wrapper and Kotlin, not by
+      # letting a channel move on its own.
+      #
+      # The trade accepted: CI no longer warns when a new Flutter stable
+      # would break this project. That warning is worth having, but not at
+      # the price of a red build on every push, which trains everyone to
+      # ignore the mail. See the upgrade note below.
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: 3.47.1
           channel: stable
           cache: true
 
@@ -113,6 +130,13 @@ jobs:
   # stops the Android half compiling. Verified locally 2026-11-09 in a fresh
   # worktree with no android/local.properties, which is this job's exact
   # starting state.
+  # KNOWN UPGRADE, deliberately not done here. Flutter 3.50.1 requires
+  # Gradle >= 9.3.1, and 3.47.1 already warns that Kotlin 2.2.20 support
+  # "will soon be dropped" in favour of >= 2.3.20. So the next Flutter bump
+  # is a three-part change — wrapper, AGP and Kotlin together — that has to
+  # be verified by building the APK and reading the artefact back, not by a
+  # green exit code. Doing it inside a CI fix would have meant shipping an
+  # unverified toolchain upgrade to stop some emails.
   android-debug-build:
     name: Android debug build
     runs-on: ubuntu-latest
@@ -127,8 +151,25 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # PINNED, not `channel: stable`. Tracking stable meant CI silently
+      # changed toolchain under the repo, and on 2026-11-27 it broke: stable
+      # moved to Flutter 3.50.1, whose Gradle plugin refuses any Gradle below
+      # 9.3.1, and this project is on 8.14.3. Every push failed the Android
+      # job and mailed a failure, while `flutter build apk --debug` passed
+      # locally on 3.47.1 — so CI was reporting on a toolchain nobody builds
+      # or ships with.
+      #
+      # The version here is the one development actually uses. Raise it
+      # deliberately, together with the Gradle wrapper and Kotlin, not by
+      # letting a channel move on its own.
+      #
+      # The trade accepted: CI no longer warns when a new Flutter stable
+      # would break this project. That warning is worth having, but not at
+      # the price of a red build on every push, which trains everyone to
+      # ignore the mail. See the upgrade note below.
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: 3.47.1
           channel: stable
           cache: true
 
