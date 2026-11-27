@@ -30,6 +30,7 @@ import 'package:rivr/services/4_infrastructure/river_data/geoglows_forecast_payl
 import 'package:rivr/ui/1_state/features/forecast/reach_data_provider.dart';
 import 'package:rivr/ui/1_state/shared/section_load_state.dart';
 import 'package:rivr/ui/2_presentation/features/forecast/pages/reach_forecast_page.dart';
+import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 
 import '../../../../helpers/fake_data.dart';
 
@@ -1897,10 +1898,11 @@ void _r2_7Tests() {
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('Fetching the global forecast'), findsOneWidget,
           reason: 'three seconds is the threshold, exactly');
-      expect(
-          find.text('Global rivers are fetched live from the GEOGLOWS model, '
-              'which usually takes 20 to 30 seconds.'),
-          findsOneWidget);
+      // The sentence itself is pinned once, in the sheet's test, against the
+      // shared constant. Here we pin that this page renders THAT constant and
+      // not a second literal copy of its own, which is how the two surfaces
+      // drifted apart in the first place.
+      expect(find.text(SlowLoadNotice.geoglowsExplanation), findsOneWidget);
       // The elapsed count is what separates "slow" from "hung" over a 26 s
       // wait. Pinned exactly: a tick that stops advancing still renders the
       // notice, so only the number catches it.

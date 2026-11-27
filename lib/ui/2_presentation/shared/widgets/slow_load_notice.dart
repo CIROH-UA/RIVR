@@ -63,6 +63,33 @@ class SlowLoadNotice extends StatefulWidget {
   /// How long a wait has to be before it is worth explaining.
   static const int showAfterSeconds = 3;
 
+  /// THE wording for a global river wait. Two surfaces show this sentence —
+  /// the map bottom sheet and the reach forecast page — and they held two
+  /// literal copies of it until review found one pinned by a test and the
+  /// other free to drift. This repository's own CLAUDE.md records the same
+  /// number drifting into eight places, so the sentence lives here and both
+  /// call sites reference it.
+  static const String geoglowsHeadline = 'Fetching the global forecast';
+
+  /// Gives the CAUSE and a typical duration, promises no ceiling, and covers
+  /// BOTH bands the notice is actually shown to.
+  ///
+  /// It read "usually takes 20 to 30 seconds" and that was the cold-container
+  /// band alone (ADR 0017: p50 22.47 s, n=45). The notice fires after three
+  /// seconds, so it is also shown to the warm-container band — a river the
+  /// instance has not fetched, p50 7.99 s over n=86, 9-17 s in section 3 —
+  /// which finishes in roughly a third of what the sentence promised. The one
+  /// device sample that motivated the sheet's version landed at ~11.5 s and
+  /// would itself have been told 20 to 30.
+  ///
+  /// "Most" rather than a ceiling: 2 of the 10 real app requests in the log
+  /// exceeded 30 s, with a measured max of 34.04 s, and promising a ceiling
+  /// the app then blows past re-creates the "it's broken" read this notice
+  /// exists to remove.
+  static const String geoglowsExplanation =
+      'Global rivers are fetched live from the GEOGLOWS model. '
+      'Most take 10 to 30 seconds.';
+
   @override
   State<SlowLoadNotice> createState() => _SlowLoadNoticeState();
 }

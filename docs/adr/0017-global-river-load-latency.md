@@ -581,7 +581,12 @@ warm and its waiting notice rarely fires. The sheet absorbs the whole wait.
 
 ⏱ MEASURED 2026-11-27 · n=1 run, frames every ~2 s · the real app built from
 `lib/main.dart`, run on an iPhone 17 simulator in debug, captured with
-`xcrun simctl io <udid> screenshot`. River 220458900 (46.320754, 27.685128,
+`xcrun simctl io <udid> screenshot`. **The tap was synthesised, not real**:
+touch injection is dead on this machine (Xcode ships no `Simulator.app` and
+no `SimulatorKit.framework`), so a temporary uncommitted `--dart-define`
+hook opened the sheet on a chosen reach instead. That changes nothing about
+the fetch, which is keyed on the reach id, but it means no map hit-test, no
+tile query and no camera move were exercised. River 220458900 (46.320754, 27.685128,
 near Barlad, Romania), chosen because the proxy had not been asked for it
 that day.
 
@@ -596,7 +601,16 @@ consistent with section 3's warm-instance-unseen-river band of 9-17 s, and
 it is NOT the cold-container case, which section 1 puts at p50 22.47 s over
 n=45.
 
-**What the sheet shows while it waits**, read from
+> **FIXED 2026-11-27.** Everything in the list below describes the sheet as
+> it was before that day's change, and is kept because the measurement is
+> what justified the fix. The sheet now shows the stream name for a GEOGLOWS
+> reach immediately, keeps its close button for the whole wait, and explains
+> the wait with an elapsed count after three seconds. Line numbers in this
+> list point at the pre-change file and no longer resolve. This repository's
+> own CLAUDE.md records why this note exists: an operational banner needs a
+> closing check or it keeps telling every reader about a solved problem.
+
+**What the sheet showed while it waited**, read from
 `reach_details_bottom_sheet.dart` and confirmed in the screenshots:
 
 - the river name is replaced by a grey `Container` 120x18 with a
@@ -622,3 +636,56 @@ install threw "Null check operator used on a null value" at
 later launches, all of which reused the account already on the simulator and
 so skipped the guest sign-in path. Mechanism unverified; the cheapest test is
 to uninstall and launch from clean twice, counting how many crash.
+
+
+## The copy was wrong for the band it is shown to (2026-11-27)
+
+⚠️ **Corrected the same day it shipped, before merge, by an independent
+review.** The notice first read *"Global rivers are fetched live from the
+GEOGLOWS model, which usually takes 20 to 30 seconds."*
+
+That sentence describes the **cold-container band alone** — p50 22.47 s over
+n=45, section 1 above. But the notice fires after three seconds, so it is
+also shown to every load in the **warm-container band**: a river the
+instance has not fetched, p50 7.99 s over n=86, which sections 3 and 9 put
+at 8-17 s. Those users were told 20 to 30 seconds and finished in roughly a
+third of it.
+
+The single device sample that motivated the change landed at ~11.5 s, so on
+the one run that justified the work the shipped copy would have been wrong
+by two to three times. The commit message's claim that "three seconds keeps
+a warm tap silent" was also wrong, and contradicted the widget's own doc
+comment, which already said the middle band "sits at 8 s, well past any
+threshold worth setting". Three seconds keeps a CACHE HIT silent, not a warm
+tap.
+
+Now reads *"Global rivers are fetched live from the GEOGLOWS model. Most
+take 10 to 30 seconds."* — which covers both bands the notice actually
+reaches, and says "most" rather than a ceiling because 2 of the 10 real app
+requests in the log exceeded 30 s with a measured max of 34.04 s.
+
+**The sentence is one constant**, `SlowLoadNotice.geoglowsExplanation`, read
+by both the sheet and the forecast page. It was two literal copies, of which
+only one was pinned by a test, so the unpinned one was free to drift — the
+failure mode this repository has already had with a latency figure that
+reached eight places.
+
+### Known-open: a widget test cannot prove the notice is visible
+
+Review demonstrated that wrapping the notice in `Opacity(opacity: 0)` left
+every assertion green, because finders match the widget tree and not pixels.
+That exact mutation is now caught by an ancestor check, but the wider class
+is not: text painted in the background colour would still pass. The widget
+screenshot harness that could have caught it was deleted on 2026-11-27 at
+Jerson's request, and the replacement is a real simulator capture, which is
+not automated. Recorded as open rather than treated as covered.
+
+### Still open after this change
+
+- How often a real tap hits the cold container rather than the warm one.
+  Nothing measures it. Cheapest test: leave the proxy idle for an hour, then
+  repeat the capture above.
+- The split between the map sheet and the forecast page as entry points. The
+  commit claimed the forecast page is "the minor path overall" and that is
+  unmeasured: favourites and notification deep links both reach it with no
+  sheet and no warm cache.
