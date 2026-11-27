@@ -164,6 +164,18 @@ export interface StoreRunReport {
   reachesToRetry: string[];
   skippedSameRun: number;
   skippedLagging: number;
+  /**
+   * Failures that upstream explained: an empty section, or a product whose
+   * window the breaker had already found shut.
+   *
+   * Exists to separate "NOAA had nothing to give this hour" from "something
+   * here is broken". ADR 0018 measures medium and long range at ~35%
+   * availability over 1,954 samples, so a run where every write failed for
+   * that reason is a normal bad-weather hour upstream, not an incident —
+   * and alerting on it at the same level as a real fault is what trains
+   * everyone to ignore the mail.
+   */
+  upstreamDeclined: number;
   results: WriteResult[];
   fetches: number;
 }
@@ -278,6 +290,7 @@ export async function runStoreUpdate(
     written: 0,
     skippedSameRun: 0,
     skippedLagging: 0,
+    upstreamDeclined: 0,
     failed: 0,
     reachesToRetry: [],
     results: [],
@@ -336,6 +349,7 @@ export async function runStoreUpdate(
           // Not fetched on purpose. Counted as failed so the totals still
           // reconcile and the reach is retried, but no request is made.
           report.failed++;
+          report.upstreamDeclined++;
           retry.add(entry.reachId);
           report.results.push({
             documentId,
@@ -416,6 +430,7 @@ export async function runStoreUpdate(
         // fault. Count the streak; once it is long enough the window is
         // treated as shut for this product.
         if (isEmptySectionError(error)) {
+          report.upstreamDeclined++;
           const streak = (emptyStreak.get(product) ?? 0) + 1;
           emptyStreak.set(product, streak);
           if (streak >= WINDOW_PROBE_REACHES) {
@@ -475,6 +490,29 @@ export async function runStoreUpdate(
  * @param {StoreRunReport} report - The run to check.
  * @throws {StoreRunAssertionError} When the outcomes cannot all be true.
  */
+/**
+ * Why a run wrote nothing.
+ *
+ * `upstream-declined` means every failure was upstream refusing to serve:
+ * an empty section, or a product whose window the breaker had already shut.
+ * ADR 0018 puts medium and long range at ~35% availability, so this happens
+ * several times a day by design and the machinery handled it correctly.
+ *
+ * `unexplained` is anything else, including a MIX — one unexplained failure
+ * among fifty declined ones still returns unexplained, because the whole
+ * point is to notice the one. That asymmetry is deliberate: the cost of a
+ * false quiet here is the six-week outage this system already had, where an
+ * hourly ERROR named 611 expired documents and nobody was reading it.
+ */
+export type EmptyRunVerdict = "upstream-declined" | "unexplained";
+
+export function classifyEmptyRun(report: StoreRunReport): EmptyRunVerdict {
+  if (report.failed <= 0) return "unexplained";
+  return report.upstreamDeclined >= report.failed
+    ? "upstream-declined"
+    : "unexplained";
+}
+
 export function assertStoreRunConsistent(report: StoreRunReport): void {
   // skippedLagging is a FLAG on a result, not an outcome — a reach can be
   // written AND lagging. Summing it double-counts, which the assertion itself
