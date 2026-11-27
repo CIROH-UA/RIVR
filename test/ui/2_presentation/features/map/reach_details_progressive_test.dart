@@ -13,6 +13,8 @@
 // regression to that design, and it FAILS against the previous implementation —
 // which requested `reachSummary`, whose fetch pulls medium range internally.
 
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -33,6 +35,8 @@ import 'package:provider/provider.dart';
 import 'package:rivr/ui/1_state/features/favorites/favorites_provider.dart';
 import 'package:rivr/ui/2_presentation/features/map/widgets/components/reach_action_buttons.dart';
 import 'package:rivr/ui/2_presentation/features/map/widgets/reach_details_bottom_sheet.dart';
+import 'package:rivr/ui/2_presentation/features/map/widgets/reach_details_disclosure.dart';
+import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 
 // ── Fakes ────────────────────────────────────────────────────────────────────
 
@@ -344,20 +348,19 @@ void main() {
       expect(find.byType(ReachDetailsBottomSheet), findsOneWidget);
       expect(find.byType(CupertinoActivityIndicator), findsWidgets,
           reason: 'a skeleton, not a blank sheet');
-      // This used to require a grey 120x18 placeholder where the title goes.
-      // That guard was written when the sheet HID the name during the load,
-      // and it was pinning the defect: on a cold global river the user spent
-      // a measured p50 22.47 s (ADR 0017, n=45) looking at a grey rectangle
-      // instead of the stream they had just tapped. The intent behind it —
-      // "something identifying is on screen before any read lands" — is
-      // better served by the name itself, so that is what is asserted now.
-      // It still fails if the header is emptied, which is what round 17's
-      // F53 was protecting against.
-      expect(find.byType(DecoratedBox), findsWidgets);
-      expect(find.text('Stream 9962444'), findsOneWidget,
-          reason: 'the id-derived name needs no network and must be shown');
+      // This used to require a grey 120x18 placeholder where the title goes,
+      // which was pinning a defect: on a cold global river the user spent a
+      // measured p50 22.47 s (ADR 0017, n=45) looking at a grey rectangle.
+      // It is NOT replaced by "the id is shown" — on NWM a real name is
+      // coming and the id would flash. What the sheet owes at this moment is
+      // a visible loading signal and a way out, so that is what is pinned.
+      //
+      // `find.byType(DecoratedBox)` used to sit here too and was deleted:
+      // once the placeholder went, the sheet's own root Container satisfied
+      // it unconditionally, so it could not fail while the sheet rendered at
+      // all and would have been read as coverage later.
       expect(find.bySemanticsLabel('Close'), findsOneWidget,
-          reason: 'and the way out must not be taken away while loading');
+          reason: 'the way out must not be taken away while loading');
       expect(repo.requested, hasLength(3),
           reason: 'all three issued, none completed');
 
@@ -1238,17 +1241,22 @@ void main() {
       await t.pump();
       await t.pump(const Duration(seconds: 10));
       expect(find.textContaining('GEOGLOWS'), findsNothing);
-      // Control: the NWM sheet still shows its own name and close button.
-      expect(find.text('Stream 9962444'), findsOneWidget);
+      // Control: the NWM sheet is not simply blank. It withholds the id
+      // because a real name is coming, but it keeps the way out and says it
+      // is working.
       expect(find.bySemanticsLabel('Close'), findsOneWidget);
+      expect(find.byType(CupertinoActivityIndicator), findsWidgets);
       await t.pump(const Duration(seconds: 60));
     });
 
-    testWidgets('the real river name replaces the id once it arrives',
+    testWidgets('a US river does NOT flash its reach id before the name',
         (t) async {
-      // Control that showing the id immediately did not freeze the header.
-      // A real delay on the metadata read is needed or the name resolves
-      // inside the first pump and no frame ever shows the id.
+      // The sibling screen guards this ("NWM: the title does not flash the
+      // reach id while loading") and ADR 0017 records the opposite claim as
+      // disproven. The first version of this change reintroduced the flip one
+      // tap away from that guard. A real delay on the metadata read is
+      // needed or the name resolves inside the first pump and no frame could
+      // show the id either way.
       _register(_RecordingRepo(delays: {
         ForecastProduct.reachMetadata: const Duration(milliseconds: 300),
       }));
@@ -1257,11 +1265,141 @@ void main() {
         onViewForecast: () {},
       )));
       await t.pump();
-      expect(find.text('Stream 9962444'), findsOneWidget);
+      expect(find.text('Stream 9962444'), findsNothing,
+          reason: 'a real name is coming on this path');
       await t.pump(const Duration(milliseconds: 400));
       await _settle(t);
+      expect(find.text('White River'), findsOneWidget,
+          reason: 'control: the header is not simply frozen empty');
+    });
+
+    testWidgets('a US river still shows a loading signal once its name lands',
+        (t) async {
+      // The regression this closes: the spinner was gated on
+      // `_isLoadingFlow && _riverName == null`, so an NWM reach whose name
+      // had arrived while its flow was still outstanding showed a name, a
+      // stream order and a collapsed disclosure, and looked finished. No
+      // notice either, because US rivers are excluded from it.
+      _register(_RecordingRepo(delays: {
+        ForecastProduct.reachMetadata: const Duration(milliseconds: 50),
+        ForecastProduct.currentFlow: const Duration(seconds: 30),
+        ForecastProduct.returnPeriods: const Duration(seconds: 30),
+      }));
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _reach(),
+        onViewForecast: () {},
+      )));
+      await t.pump(const Duration(milliseconds: 200));
+
       expect(find.text('White River'), findsOneWidget);
-      expect(find.text('Stream 9962444'), findsNothing);
+      expect(find.byType(CupertinoActivityIndicator), findsWidgets,
+          reason: 'flow is still 30s away and the sheet must say so');
+      await t.pump(const Duration(seconds: 31));
+      await _settle(t);
+    });
+
+    testWidgets('tapping Close actually dismisses the sheet', (t) async {
+      // find.bySemanticsLabel('Close') only proves an icon is painted. Review
+      // showed `onPressed: null` survives every other guard in this group, so
+      // the control is exercised through a real modal route here.
+      _register(hung());
+      late BuildContext ctx;
+      // The provider sits ABOVE CupertinoApp: showCupertinoModalPopup pushes
+      // onto the root navigator, so a provider inside `home` is not an
+      // ancestor of the popup and the sheet's favourite button throws.
+      await t.pumpWidget(ChangeNotifierProvider<FavoritesProvider>(
+        create: (_) => _FakeFavorites(),
+        child: CupertinoApp(
+          home: Builder(builder: (c) {
+            ctx = c;
+            return const CupertinoPageScaffold(child: SizedBox.shrink());
+          }),
+        ),
+      ));
+
+      unawaited(showCupertinoModalPopup<void>(
+        context: ctx,
+        builder: (_) => ReachDetailsBottomSheet(
+          selectedReach: _geoglowsReach(),
+          onViewForecast: () {},
+        ),
+      ));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
+      expect(find.byType(ReachDetailsBottomSheet), findsOneWidget);
+
+      await t.tap(find.descendant(
+        of: find.byType(CupertinoButton),
+        matching: find.byIcon(CupertinoIcons.xmark_circle_fill),
+      ));
+      // The popup's exit transition is ~335ms; pump past it generously
+      // rather than guessing, since the hung reads keep timers alive.
+      for (var i = 0; i < 10; i++) {
+        await t.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.byType(ReachDetailsBottomSheet), findsNothing,
+          reason: 'the close button must dismiss, not merely exist');
+      // Drain the hung read's timer, as every other test in this group does.
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('the notice sits above the rest of the sheet', (t) async {
+      // The code comment claims placement as its reason for existing. Without
+      // this, moving the notice to the bottom of the column passes every
+      // other guard, because finders are blind to vertical order.
+      _register(hung());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+      await t.pump(const Duration(seconds: 4));
+
+      expect(
+        t.getCenter(find.text(SlowLoadNotice.geoglowsHeadline)).dy,
+        lessThan(t.getCenter(find.byType(ReachDetailsDisclosure)).dy),
+        reason: 'the explanation must not be pushed below the fold',
+      );
+
+      // Placement is not enough on its own: review showed the whole notice
+      // could be wrapped in `Opacity(opacity: 0)` with every text finder
+      // still green, because finders match the widget tree and not pixels.
+      // This closes that exact mutation. It does NOT close the wider class —
+      // text painted in the background colour would still pass — and with
+      // the screenshot harness gone there is no pixel check in the repo to
+      // close it properly. Recorded as known-open rather than pretended shut.
+      expect(
+        find.ancestor(
+          of: find.text(SlowLoadNotice.geoglowsHeadline),
+          matching: find.byWidgetPredicate(
+              (w) => w is Opacity && w.opacity < 1.0),
+        ),
+        findsNothing,
+        reason: 'the notice must be visible, not merely mounted',
+      );
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('the wording is the shared one, not a second copy', (t) async {
+      // Two literal copies of this sentence existed and only one was pinned,
+      // so the sheet's was free to drift. Both call sites now reference the
+      // constant and this fails if either is replaced by a literal.
+      _register(hung());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+      await t.pump(const Duration(seconds: 4));
+      expect(find.text(SlowLoadNotice.geoglowsExplanation), findsOneWidget);
+      expect(
+        SlowLoadNotice.geoglowsExplanation,
+        'Global rivers are fetched live from the GEOGLOWS model. '
+        'Most take 10 to 30 seconds.',
+        reason: '"20 to 30 seconds" was the cold band alone, and the notice '
+            'fires at 3s so the 8-17s warm band sees it too',
+      );
+      await t.pump(const Duration(seconds: 60));
     });
   });
 }

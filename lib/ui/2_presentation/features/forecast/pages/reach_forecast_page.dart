@@ -765,18 +765,12 @@ class _ReachForecastPageState extends State<ReachForecastPage> {
       return const SingleChildScrollView(
         child: Column(
           children: [
+            // The wording is a shared constant on purpose: the map sheet
+            // shows the same sentence, and two literal copies drifted apart
+            // the moment the second one was written.
             SlowLoadNotice(
-              headline: 'Fetching the global forecast',
-              // Says the CAUSE and a typical duration, and deliberately
-              // promises no ceiling. The first version read "the first one can
-              // take up to 30 seconds"; review showed both halves contradicted
-              // by ADR 0017 — a river the proxy has not fetched costs 8 s even
-              // on a warm instance, so it is not only the first, and 2 of the
-              // 10 real app requests in the log exceeded 30 s, with a measured
-              // max of 34.04 s. Promising a ceiling the app then blows past
-              // re-creates the "it's broken" read this notice exists to remove.
-              explanation: 'Global rivers are fetched live from the GEOGLOWS '
-                  'model, which usually takes 20 to 30 seconds.',
+              headline: SlowLoadNotice.geoglowsHeadline,
+              explanation: SlowLoadNotice.geoglowsExplanation,
             ),
             _ForecastSkeleton(),
           ],

@@ -96,9 +96,24 @@ class ReachDetailsBottomSheet extends StatefulWidget {
 
 class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
 
-  // Progressive loading states
-  bool _isLoadingFlow = false;
-  bool _isLoadingClassification = false;
+  // Progressive loading states.
+  //
+  // Both start TRUE because initState calls _loadDataProgressively
+  // unconditionally, so "not loading" was never a state the first frame was
+  // actually in. It mattered once the header's no-flash rule started reading
+  // this flag: with a false first frame an NWM reach painted `Stream <id>`
+  // for one frame before the flag flipped, which is the flip the rule
+  // exists to prevent.
+  bool _isLoadingFlow = true;
+  bool _isLoadingClassification = true;
+
+  /// Whether the NAME is still coming. Separate from [_isLoadingFlow] on
+  /// purpose: the three reads are issued together and finish in any order, so
+  /// the flow can land while the name is still in flight. The header's
+  /// no-flash rule has to key on this one — keyed on the flow it showed the
+  /// reach id the moment a fast flow read completed, which is exactly the
+  /// flash it was written to prevent.
+  bool _isLoadingName = true;
   String? _errorMessage;
 
   // Essential data
@@ -217,17 +232,18 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // The id-derived name needs no network, so there is never a
-                // reason to withhold it. This used to be a grey 120x18
-                // rectangle for the whole load, which on a cold global river
-                // is a measured p50 of 22.47 s (ADR 0017, n=45) of not
-                // telling the user what they tapped. The real name replaces
-                // it in place the moment `reachMetadata` lands.
+                // This used to be a grey 120x18 rectangle for the whole
+                // load, which on a cold global river is a measured p50 of
+                // 22.47 s (ADR 0017, n=45) of not telling the user what they
+                // tapped. What replaces it is NOT "always show the id", and
+                // the distinction is the whole of [_headerName]: on GEOGLOWS
+                // the id-derived name is the final answer, on NWM it would be
+                // a flash replaced a moment later by the real one.
                 Row(
                   children: [
                     Flexible(
                       child: Text(
-                        _riverName ?? widget.selectedReach.displayName,
+                        _headerName,
                         style: TextStyle(
                           fontSize: 18,
                           fontWeight: FontWeight.w600,
@@ -235,7 +251,16 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
                         ),
                       ),
                     ),
-                    if (_isLoadingFlow && _riverName == null) ...[
+                    // Gated on the load alone. It was gated on
+                    // `_isLoadingFlow && _riverName == null`, which left one
+                    // real state with no loading signal anywhere on the
+                    // sheet: an NWM reach whose name had landed while its
+                    // flow was still outstanding showed a name, a stream
+                    // order and a collapsed disclosure, and looked finished.
+                    // Review found it; the repo's own retaken Phase 0 table
+                    // puts the light NOAA endpoints at 94% around 4 s, so
+                    // that window is not hypothetical.
+                    if (_isLoadingFlow) ...[
                       const SizedBox(width: 8),
                       const SizedBox(
                         width: 12,
@@ -278,6 +303,31 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     );
   }
 
+  /// What the header shows, and the two paths differ on purpose.
+  ///
+  /// GEOGLOWS carries no upstream river name at all, so `Stream <id>` IS the
+  /// final answer and withholding it buys nothing but a blank header for a
+  /// measured p50 22.47 s (ADR 0017, n=45).
+  ///
+  /// NWM does carry a real name, and `reachMetadata` is the cheapest of the
+  /// three reads, so showing the id first would flash a value that is
+  /// replaced a moment later. ADR 0017 already records "the page can show the
+  /// reach id as its name during the wait, because that is the final value
+  /// arriving early" as FALSE for exactly this reason, and
+  /// `reach_forecast_page_test.dart` guards the no-flash behaviour on the
+  /// sibling screen. The first version of this sheet change reintroduced the
+  /// flip one tap away from that guard; this is the same policy as the
+  /// forecast page, so the two screens now agree.
+  ///
+  /// The id is still the fallback once loading ends without a name, which is
+  /// what `displayName` was always for.
+  String get _headerName {
+    final loaded = _riverName;
+    if (loaded != null && loaded.isNotEmpty) return loaded;
+    if (_isLoadingName && !_isGlobalRiver) return '';
+    return widget.selectedReach.displayName;
+  }
+
   /// Only GEOGLOWS reaches wait on the slow path. US reaches read NOAA
   /// through the store and are not what ADR 0017 measured, so telling their
   /// users about a 20-30 second GEOGLOWS fetch would be false.
@@ -297,9 +347,8 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
           // loading content, and off-screen entirely at larger text sizes.
           if (_isGlobalRiver && _isLoadingFlow)
             const SlowLoadNotice(
-              headline: 'Fetching the global forecast',
-              explanation: 'Global rivers are fetched live from the GEOGLOWS '
-                  'model, which usually takes 20 to 30 seconds.',
+              headline: SlowLoadNotice.geoglowsHeadline,
+              explanation: SlowLoadNotice.geoglowsExplanation,
             ),
           if (_errorMessage != null) _buildErrorCard(),
           if (_currentFlow != null) ...[
@@ -410,6 +459,12 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
   void _retryLoad() {
     setState(() {
       _errorMessage = null; // defensive: _retryLoad already clears it
+      // Cleared so a retry cannot render the waiting notice above a flow
+      // value from the previous attempt. Not reachable today — the only
+      // cards that offer Retry require there to be no flow — but the notice
+      // is new and the pairing would be a lie if a future path allowed it.
+      _currentFlow = null;
+      _isLoadingName = true;
       _isLoadingFlow = true;
       _isLoadingClassification = true;
     });
@@ -584,10 +639,15 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
     // 2026-08-22 outage this kept answering while every flow series 504'd.
     unawaited(repo.read(keyFor(ForecastProduct.reachMetadata)).then((entry) {
       logTiming('reachMetadata', entry != null);
-      if (!mounted || entry == null) return;
+      if (!mounted) return;
+      if (entry == null) {
+        setState(() => _isLoadingName = false);
+        return;
+      }
       final m = ReachMetadataPayload.decode(entry);
       anySucceeded = true;
       setState(() {
+        _isLoadingName = false;
         _riverName = m.riverName;
         _formattedLocation = m.formattedLocation;
         _latitude = m.latitude;
@@ -600,6 +660,7 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
       }
     }, onError: (Object e) {
       logTiming('reachMetadata', false);
+      if (mounted) setState(() => _isLoadingName = false);
       _failedProducts.add('name');
       AppLogger.warning('ReachDetailsSheet', 'Reach metadata failed: $e');
     }).whenComplete(markSettled));
