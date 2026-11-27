@@ -28,7 +28,7 @@ import 'package:rivr/utils/flow_format.dart';
 import 'package:rivr/utils/forecast_peak.dart';
 import 'package:rivr/utils/forecast_trend.dart';
 import 'package:rivr/ui/2_presentation/features/forecast/widgets/return_periods_sheet.dart';
-import 'package:rivr/ui/2_presentation/features/forecast/widgets/slow_load_notice.dart';
+import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 import 'package:rivr/ui/2_presentation/features/map/widgets/stream_map_sheet.dart';
 import 'package:rivr/models/1_domain/shared/forecast_source.dart';
 import 'package:rivr/models/1_domain/features/forecast/reach_details_data.dart';

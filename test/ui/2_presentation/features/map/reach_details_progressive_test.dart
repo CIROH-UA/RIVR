@@ -344,18 +344,20 @@ void main() {
       expect(find.byType(ReachDetailsBottomSheet), findsOneWidget);
       expect(find.byType(CupertinoActivityIndicator), findsWidgets,
           reason: 'a skeleton, not a blank sheet');
-      // The title-block skeleton specifically (round 17, F53): the assertion
-      // above is satisfied by the header's trailing spinner alone, so the
-      // whole title skeleton was deletable with the suite green.
+      // This used to require a grey 120x18 placeholder where the title goes.
+      // That guard was written when the sheet HID the name during the load,
+      // and it was pinning the defect: on a cold global river the user spent
+      // a measured p50 22.47 s (ADR 0017, n=45) looking at a grey rectangle
+      // instead of the stream they had just tapped. The intent behind it —
+      // "something identifying is on screen before any read lands" — is
+      // better served by the name itself, so that is what is asserted now.
+      // It still fails if the header is emptied, which is what round 17's
+      // F53 was protecting against.
       expect(find.byType(DecoratedBox), findsWidgets);
-      expect(
-          find.byWidgetPredicate((w) =>
-              w is Container &&
-              w.constraints?.maxHeight != null &&
-              w.decoration is BoxDecoration &&
-              (w.decoration as BoxDecoration).borderRadius != null),
-          findsWidgets,
-          reason: 'the grey title placeholder bars must render while loading');
+      expect(find.text('Stream 9962444'), findsOneWidget,
+          reason: 'the id-derived name needs no network and must be shown');
+      expect(find.bySemanticsLabel('Close'), findsOneWidget,
+          reason: 'and the way out must not be taken away while loading');
       expect(repo.requested, hasLength(3),
           reason: 'all three issued, none completed');
 
@@ -1116,4 +1118,150 @@ void main() {
     });
   });
 
+  // ── Honest waiting on the sheet ───────────────────────────────────────────
+  //
+  // The sheet is the screen a map tap actually lands on, and it absorbs the
+  // whole GEOGLOWS wait: the repository caches the answer, so the forecast
+  // page behind it is warm. Measured 2026-11-27 on an iPhone 17 simulator
+  // against river 220458900 (a river the proxy had not been asked for that
+  // day): waiting at 1.5 s, landed at 11.5 s. ADR 0017 puts a cold container
+  // at p50 22.47 s over n=45.
+  //
+  // Before this group the sheet showed, for that whole wait, a grey 120x18
+  // rectangle where the name belongs and a spinner where the close button
+  // belongs, with no text saying why.
+  group('honest waiting on the sheet', () {
+    /// Every read hung, so the sheet is pinned in its loading state and the
+    /// waiting behaviour is what the test sees.
+    _RecordingRepo hung({Duration d = const Duration(seconds: 60)}) =>
+        _RecordingRepo(delays: {
+          ForecastProduct.reachMetadata: d,
+          ForecastProduct.currentFlow: d,
+          ForecastProduct.returnPeriods: d,
+          ForecastProduct.geoglowsForecast: d,
+        });
+
+    testWidgets('the stream name is on screen before anything lands',
+        (t) async {
+      _register(hung());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+
+      // The id-derived name needs no network, so there is no reason to hide it.
+      expect(find.text('Stream 760021642'), findsOneWidget);
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('the close button stays visible for the whole wait',
+        (t) async {
+      _register(hung());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+      expect(find.bySemanticsLabel('Close'), findsOneWidget,
+          reason: 'the dismiss control must exist at the start of the wait');
+
+      await t.pump(const Duration(seconds: 10));
+      expect(find.bySemanticsLabel('Close'), findsOneWidget,
+          reason: 'and must not disappear part way through it');
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('a cold global load explains itself and counts the wait',
+        (t) async {
+      _register(hung());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+
+      // Silent while the wait could still be short. Pinned either side of the
+      // threshold so a one-second change to it fails here.
+      await t.pump(const Duration(seconds: 1));
+      expect(find.textContaining('GEOGLOWS'), findsNothing);
+      await t.pump(const Duration(seconds: 1));
+      expect(find.textContaining('GEOGLOWS'), findsNothing);
+
+      await t.pump(const Duration(seconds: 1));
+      expect(find.textContaining('GEOGLOWS'), findsOneWidget);
+      expect(find.text('3s'), findsOneWidget);
+
+      await t.pump(const Duration(seconds: 4));
+      expect(find.text('7s'), findsOneWidget);
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('a warm global load never shows the notice', (t) async {
+      // Control for the guard above: if the notice appeared unconditionally
+      // every assertion in this group would still pass, and every fast tap
+      // would be told it is slow.
+      _register(_RecordingRepo());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      for (var i = 0; i < 20; i++) {
+        await t.pump(const Duration(milliseconds: 50));
+        expect(find.textContaining('GEOGLOWS'), findsNothing);
+      }
+    });
+
+    testWidgets('the notice goes away once the forecast lands', (t) async {
+      _register(_RecordingRepo(delays: {
+        ForecastProduct.geoglowsForecast: const Duration(seconds: 5),
+      }));
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _geoglowsReach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+      await t.pump(const Duration(seconds: 3));
+      expect(find.textContaining('GEOGLOWS'), findsOneWidget);
+
+      await t.pump(const Duration(seconds: 3));
+      await _settle(t);
+      expect(find.textContaining('GEOGLOWS'), findsNothing);
+    });
+
+    testWidgets('a US river never shows the global notice', (t) async {
+      _register(hung());
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _reach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+      await t.pump(const Duration(seconds: 10));
+      expect(find.textContaining('GEOGLOWS'), findsNothing);
+      // Control: the NWM sheet still shows its own name and close button.
+      expect(find.text('Stream 9962444'), findsOneWidget);
+      expect(find.bySemanticsLabel('Close'), findsOneWidget);
+      await t.pump(const Duration(seconds: 60));
+    });
+
+    testWidgets('the real river name replaces the id once it arrives',
+        (t) async {
+      // Control that showing the id immediately did not freeze the header.
+      // A real delay on the metadata read is needed or the name resolves
+      // inside the first pump and no frame ever shows the id.
+      _register(_RecordingRepo(delays: {
+        ForecastProduct.reachMetadata: const Duration(milliseconds: 300),
+      }));
+      await t.pumpWidget(_wrap(ReachDetailsBottomSheet(
+        selectedReach: _reach(),
+        onViewForecast: () {},
+      )));
+      await t.pump();
+      expect(find.text('Stream 9962444'), findsOneWidget);
+      await t.pump(const Duration(milliseconds: 400));
+      await _settle(t);
+      expect(find.text('White River'), findsOneWidget);
+      expect(find.text('Stream 9962444'), findsNothing);
+    });
+  });
 }

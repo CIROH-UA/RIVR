@@ -22,6 +22,7 @@ import 'package:rivr/services/4_infrastructure/river_data/narrow_nwm_payloads.da
 import 'package:rivr/services/4_infrastructure/river_data/reach_metadata_payload.dart';
 import 'package:rivr/models/1_domain/features/map/selected_reach.dart';
 import 'package:rivr/ui/2_presentation/features/map/widgets/components/reach_action_buttons.dart';
+import 'package:rivr/ui/2_presentation/shared/widgets/slow_load_notice.dart';
 
 /// Bottom sheet for a tapped stream, loaded progressively (ADR 0011 Phase 1).
 ///
@@ -216,29 +217,25 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Show loading state until we have the real river name
-                if (_riverName != null)
-                  Text(
-                    _riverName!,
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                      color: CupertinoColors.label.resolveFrom(context),
-                    ),
-                  )
-                else if (_isLoadingFlow)
-                  Row(
-                    children: [
-                      Container(
-                        width: 120,
-                        height: 18,
-                        decoration: BoxDecoration(
-                          color: CupertinoColors.systemGrey4.resolveFrom(
-                            context,
-                          ),
-                          borderRadius: BorderRadius.circular(4),
+                // The id-derived name needs no network, so there is never a
+                // reason to withhold it. This used to be a grey 120x18
+                // rectangle for the whole load, which on a cold global river
+                // is a measured p50 of 22.47 s (ADR 0017, n=45) of not
+                // telling the user what they tapped. The real name replaces
+                // it in place the moment `reachMetadata` lands.
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        _riverName ?? widget.selectedReach.displayName,
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          color: CupertinoColors.label.resolveFrom(context),
                         ),
                       ),
+                    ),
+                    if (_isLoadingFlow && _riverName == null) ...[
                       const SizedBox(width: 8),
                       const SizedBox(
                         width: 12,
@@ -246,18 +243,8 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
                         child: CupertinoActivityIndicator(radius: 6),
                       ),
                     ],
-                  )
-                else
-                  Text(
-                    widget
-                        .selectedReach
-                        .displayName, // Fallback if loading failed
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                      color: CupertinoColors.label.resolveFrom(context),
-                    ),
-                  ),
+                  ],
+                ),
                 const SizedBox(height: 4),
                 Text(
                   widget.selectedReach.streamOrderDescription,
@@ -270,24 +257,32 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
             ),
           ),
 
-          // Loading indicator or close button
-          if (_isLoadingFlow)
-            const CupertinoActivityIndicator(radius: 8)
-          else
-            CupertinoButton(
-              padding: EdgeInsets.zero,
-              onPressed: () => Navigator.pop(context),
-              child: Icon(
-                CupertinoIcons.xmark_circle_fill,
-                color: CupertinoColors.systemGrey2.resolveFrom(context),
-                size: 24,
-                semanticLabel: 'Close',
-              ),
+          // The close button is ALWAYS here. It used to be swapped for a
+          // spinner while loading, which removed the one control that
+          // dismisses the sheet for exactly as long as the wait lasted. The
+          // sheet is barrier-dismissible, so nobody was trapped, but nothing
+          // on screen said so. Loading is reported next to the name and in
+          // the notice below, neither of which costs the user a way out.
+          CupertinoButton(
+            padding: EdgeInsets.zero,
+            onPressed: () => Navigator.pop(context),
+            child: Icon(
+              CupertinoIcons.xmark_circle_fill,
+              color: CupertinoColors.systemGrey2.resolveFrom(context),
+              size: 24,
+              semanticLabel: 'Close',
             ),
+          ),
         ],
       ),
     );
   }
+
+  /// Only GEOGLOWS reaches wait on the slow path. US reaches read NOAA
+  /// through the store and are not what ADR 0017 measured, so telling their
+  /// users about a 20-30 second GEOGLOWS fetch would be false.
+  bool get _isGlobalRiver =>
+      widget.selectedReach.source == ForecastSource.geoglows;
 
   Widget _buildContent() {
     return Padding(
@@ -297,6 +292,15 @@ class _ReachDetailsBottomSheetState extends State<ReachDetailsBottomSheet> {
           // Flow first, metadata second. The old order led with Reach ID and
           // coordinates, so the sheet answered "which reach is this" before
           // "is the river high" — which is the question that opened it.
+          // Above the rest on purpose: a review found the same element sat
+          // below the fold on a 375x667 screen when it was placed after the
+          // loading content, and off-screen entirely at larger text sizes.
+          if (_isGlobalRiver && _isLoadingFlow)
+            const SlowLoadNotice(
+              headline: 'Fetching the global forecast',
+              explanation: 'Global rivers are fetched live from the GEOGLOWS '
+                  'model, which usually takes 20 to 30 seconds.',
+            ),
           if (_errorMessage != null) _buildErrorCard(),
           if (_currentFlow != null) ...[
             ReachFlowTiles(
