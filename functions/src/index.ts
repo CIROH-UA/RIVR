@@ -13,6 +13,7 @@ import {
   runStoreWriteThrough,
 } from "./store-service.js";
 import {fetchForStore} from "./store-upstream.js";
+import {classifyEmptyRun} from "./store-run.js";
 import {sourceOfFavourite} from "./notification-service.js";
 
 
@@ -458,13 +459,36 @@ export const storeRefreshHourly = functions
     // already been stale for hours.
     //
     // This fires in the hour it happens. Audited 2026-11-09.
+    //
+    // Severity depends on WHY it wrote nothing, and that distinction is the
+    // difference between an alert worth reading and mail nobody opens.
+    //
+    // When every failure was upstream declining to serve — an empty section,
+    // or a product whose window the breaker had already found shut — the
+    // machinery did exactly what it is designed to do. ADR 0018 measures
+    // medium and long range at ~35% availability over 1,954 samples, so that
+    // happens several times a day. It was paging at ERROR, which is what the
+    // `store_wrote_nothing` log metric keys on, so the P3 alert fired on
+    // normal upstream weather and buried the case it exists to catch.
+    //
+    // Anything else, including a single unexplained failure among fifty
+    // declined ones, stays ERROR.
     if (outcome.ran && written === 0 && failed > 0) {
-      logger.error("store run wrote nothing", {
+      const detail = {
         planned: outcome.report?.planned ?? 0,
         failed,
+        upstreamDeclined: outcome.report?.upstreamDeclined ?? 0,
         reason: outcome.reason,
         reachesToRetry: outcome.report?.reachesToRetry?.length ?? 0,
-      });
+      };
+      const verdict = outcome.report
+        ? classifyEmptyRun(outcome.report)
+        : "unexplained";
+      if (verdict === "upstream-declined") {
+        logger.warn("store run wrote nothing: upstream declined", detail);
+      } else {
+        logger.error("store run wrote nothing", detail);
+      }
     }
 
     await evaluateAlertsAfterStoreRun("nwm run advanced", outcome);

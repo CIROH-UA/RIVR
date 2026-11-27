@@ -26,6 +26,7 @@ import {
   runStoreUpdate,
   writtenDocumentIds,
   WINDOW_PROBE_REACHES,
+  classifyEmptyRun,
 } from "./store-run.js";
 import {StoreDocument, buildStoreDocument} from "./store-document.js";
 import {ForecastProductId} from "./store-keys.js";
@@ -118,7 +119,7 @@ describe("guard 1 — no new run means zero fetches", () => {
   test("the assertion catches a fetch on an empty plan", () => {
     const bogus: StoreRunReport = {
       productsTriggered: [], planned: 0, written: 0,
-      failed: 0, skippedSameRun: 0, skippedLagging: 0,
+      failed: 0, skippedSameRun: 0, skippedLagging: 0, upstreamDeclined: 0,
       reachesToRetry: [], results: [], fetches: 3,
     };
     assert.throws(() => assertStoreRunConsistent(bogus),
@@ -317,7 +318,7 @@ describe("guard 12 — silent failure is impossible", () => {
   test("outcomes that do not sum to the plan throw", () => {
     const bogus: StoreRunReport = {
       productsTriggered: ["shortRange"], planned: 10, written: 3,
-      skippedSameRun: 1, skippedLagging: 0, failed: 1, reachesToRetry: [],
+      skippedSameRun: 1, skippedLagging: 0, upstreamDeclined: 0, failed: 1, reachesToRetry: [],
       results: [], fetches: 5,
     };
     assert.throws(() => assertStoreRunConsistent(bogus),
@@ -328,7 +329,7 @@ describe("guard 12 — silent failure is impossible", () => {
   test("more fetches than planned writes throws", () => {
     const bogus: StoreRunReport = {
       productsTriggered: ["shortRange"], planned: 1, written: 1,
-      skippedSameRun: 0, skippedLagging: 0, failed: 0,
+      skippedSameRun: 0, skippedLagging: 0, upstreamDeclined: 0, failed: 0,
       reachesToRetry: [],
       results: [{
         documentId: "nwm__1__shortRange", reachId: "1", source: "nwm",
@@ -344,7 +345,7 @@ describe("guard 12 — silent failure is impossible", () => {
   test("a dropped retry entry throws", () => {
     const bogus: StoreRunReport = {
       productsTriggered: ["shortRange"], planned: 1, written: 0,
-      skippedSameRun: 0, skippedLagging: 0, failed: 1,
+      skippedSameRun: 0, skippedLagging: 0, upstreamDeclined: 0, failed: 1,
       reachesToRetry: [], // the failure was silently not queued
       results: [{
         documentId: "nwm__1__shortRange", reachId: "1", source: "nwm",
@@ -527,6 +528,59 @@ describe("a shut upstream window stops the fan-out", () => {
       "and every reach is still reported failed and retried, so the totals " +
       "reconcile and nothing is silently dropped");
     assert.equal(report.reachesToRetry.length, 8);
+
+    // The counter the P3 alert's severity now depends on. Both halves must
+    // be counted: the three reaches that actually got an empty section, and
+    // the five the breaker skipped without asking. A mutation dropping
+    // either increment left every classifyEmptyRun test green, because
+    // those build their reports by hand — the wiring is only visible here.
+    assert.equal(report.upstreamDeclined, 8,
+      "all eight failures are upstream declining to serve: three measured, " +
+      "five skipped once the window was judged shut");
+    assert.equal(classifyEmptyRun(report), "upstream-declined",
+      "so this run must NOT page; it is a normal bad-weather hour upstream");
+  });
+
+  test("a transport failure is NOT counted as upstream declining", async () => {
+    // Control. Without it, counting every failure as declined would pass
+    // the assertion above and silence the alert completely.
+    const d = deps({
+      async fetchProduct() {
+        throw new Error("socket hang up");
+      },
+    });
+
+    const report = await runStoreUpdate(
+      workListOf({favoriteReachIds: ["1", "2", "3", "4"]}),
+      ["mediumRange"],
+      d.deps,
+    );
+
+    assert.equal(report.failed, 4);
+    assert.equal(report.upstreamDeclined, 0,
+      "a dropped connection is not NOAA declining to serve");
+    assert.equal(classifyEmptyRun(report), "unexplained",
+      "and four reaches failing on transport must still page");
+  });
+
+  test("one transport failure among empty sections still pages", async () => {
+    // The mixed case, which is the one the asymmetry exists for.
+    const d = deps({
+      async fetchProduct(source, reachId, product) {
+        if (reachId === "1") throw new Error("socket hang up");
+        throw emptySection(reachId, product);
+      },
+    });
+
+    const report = await runStoreUpdate(
+      workListOf({favoriteReachIds: ["1", "2", "3", "4", "5", "6"]}),
+      ["mediumRange"],
+      d.deps,
+    );
+
+    assert.ok(report.upstreamDeclined < report.failed,
+      "the transport failure is not explained by upstream");
+    assert.equal(classifyEmptyRun(report), "unexplained");
   });
 
   test("the breaker is per product, so a healthy one is unaffected", async () => {
@@ -610,5 +664,62 @@ describe("a shut upstream window stops the fan-out", () => {
       "per-request lottery, not a shut window, and reaches 7 and 8 must " +
       "still be asked for");
     assert.equal(report.written, 5);
+  });
+});
+
+// ── Why a run wrote nothing ──────────────────────────────────────────────
+//
+// The P3 "store run wrote nothing" alert fired several times a day and the
+// mail stopped being read. Measured 2026-11-27 against production logs: the
+// runs it fired on reported `reason: "upstream advanced"` with every single
+// planned write failed (88 of 88 at 08:05 UTC, 152 of 176 at 07:06), and
+// the warnings underneath were all "200 with no mediumRange section after 6
+// attempts" followed by the breaker's "upstream window shut, skipping
+// product". That is NOAA declining to serve, which ADR 0018 measures at
+// ~35% availability over 1,954 samples, handled exactly as designed.
+//
+// The alert keys on severity ERROR, so the fix is to reserve ERROR for runs
+// that wrote nothing for a reason upstream did NOT explain.
+describe("classifyEmptyRun", () => {
+  const base = (over: Partial<StoreRunReport>): StoreRunReport => ({
+    productsTriggered: ["mediumRange"], planned: 0, written: 0, failed: 0,
+    skippedSameRun: 0, skippedLagging: 0, upstreamDeclined: 0,
+    reachesToRetry: [], results: [], fetches: 0, ...over,
+  });
+
+  test("every failure explained by upstream is not an incident", () => {
+    assert.equal(
+      classifyEmptyRun(base({planned: 88, failed: 88, upstreamDeclined: 88})),
+      "upstream-declined",
+      "the 08:05 production run: 88 of 88 failed, all empty sections"
+    );
+  });
+
+  test("ONE unexplained failure among many declined is still an incident",
+    () => {
+      // The asymmetry is the whole point. A system that only alerts when
+      // everything breaks is the one that served a 196-hour-old run for six
+      // weeks while logging an hourly ERROR nobody read.
+      assert.equal(
+        classifyEmptyRun(base({planned: 88, failed: 88, upstreamDeclined: 87})),
+        "unexplained"
+      );
+    });
+
+  test("no upstream explanation at all is an incident", () => {
+    assert.equal(
+      classifyEmptyRun(base({planned: 35, failed: 35, upstreamDeclined: 0})),
+      "unexplained"
+    );
+  });
+
+  test("a run with no failures is never classified as declined", () => {
+    // Guards the boundary: 0 >= 0 is true, so a naive comparison would call
+    // a clean run "upstream-declined" and, if the caller ever stopped
+    // checking failed > 0 first, silence a real one.
+    assert.equal(
+      classifyEmptyRun(base({planned: 35, written: 35, failed: 0})),
+      "unexplained"
+    );
   });
 });
