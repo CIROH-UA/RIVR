@@ -254,9 +254,20 @@ class _MockSettingsRepository implements ISettingsRepository {
   Future<ServiceResult<UserSettings?>> updateNotificationFrequency(
           String userId, int frequency) async =>
       ServiceResult.success(null);
+  /// Lets a test act while `syncAfterLogin` is in flight. That await is the
+  /// window the auth stream's stale cold-start null used to land in, and
+  /// nothing else in this file could reach it.
+  Future<void> Function()? duringSync;
+
   @override
-  Future<ServiceResult<UserSettings?>> syncAfterLogin(String userId) async =>
-      ServiceResult.success(null);
+  Future<ServiceResult<UserSettings?>> syncAfterLogin(String userId) async {
+    final hook = duringSync;
+    if (hook != null) await hook();
+    // Returns [settings], not null: the provider reads THIS method, so a
+    // control asserting "the settings still arrive" has to be able to see a
+    // value come back through it.
+    return ServiceResult.success(settings);
+  }
 }
 
 class _MockFCMService implements IFCMService {
@@ -296,8 +307,17 @@ class _MockFCMService implements IFCMService {
   Future<void> disableWeeklyOutlook(String userId) async {}
   @override
   Future<bool> isEnabledForUser(String userId) async => false;
+
+  /// Recorded: the token refresh is the SECOND place the settings load
+  /// dereferenced the current user after an await, and it sits behind a
+  /// notifications-enabled check, so no test reached it until one set
+  /// settings and raced the stream at the same time.
+  final List<String> refreshedFor = [];
+
   @override
-  Future<void> refreshTokenIfNeeded(String userId) async {}
+  Future<void> refreshTokenIfNeeded(String userId) async {
+    refreshedFor.add(userId);
+  }
   @override
   Future<void> unregisterDeviceToken(String userId) async {}
   @override
@@ -351,6 +371,126 @@ void main() {
     provider.dispose();
     mockAuthRepo.dispose();
     GetIt.I.reset();
+  });
+
+  // ── The fresh-install crash ───────────────────────────────────────────
+  //
+  // Seen once on a real iPhone 17 simulator, 2026-11-27, on the FIRST launch
+  // after a clean install: "Null check operator used on a null value" at
+  // auth_provider.dart, reported to Crashlytics. It did not recur on three
+  // later launches, all of which reused the account already on the device
+  // and so never took the guest sign-in path.
+  //
+  // The mechanism, which these tests pin rather than assume: `.listen()` with
+  // an async callback does NOT serialise. A settings load started for a
+  // signed-in user can still be awaiting when the next auth event arrives,
+  // and on a cold start that next event is the stream's own initial
+  // signed-out value. It sets the current user to null, the load resumes,
+  // and the next line asserts that same user is not null.
+  group('an auth event arriving mid-load', () {
+    test('a stale signed-out event during the settings load does not crash',
+        () async {
+      await provider.initialize();
+
+      mockSettingsRepo.duringSync = () async {
+        // The window. Exactly what Firebase does when its first emission
+        // lands after a sign-in has already completed.
+        mockAuthRepo.simulateAuthStateNull();
+        await Future<void>.delayed(Duration.zero);
+      };
+
+      mockAuthRepo.simulateGuest();
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      // Nothing to assert beyond "it got here". The defect was an exception
+      // thrown inside an async stream callback, which fails the test as an
+      // unhandled error before any expect runs.
+      expect(provider.isInitialized, isTrue);
+    });
+
+    test('the load that started still writes the settings it fetched',
+        () async {
+      // Control for the guard above. Swallowing the exception, or bailing
+      // out of the load the moment the user reference goes, would also stop
+      // it crashing and would silently drop the settings the user needs.
+      mockSettingsRepo.settings = UserSettings(
+        userId: 'guest-uid',
+        email: '',
+        firstName: '',
+        lastName: '',
+        preferredFlowUnit: FlowUnit.cfs,
+        preferredTimeFormat: TimeFormat.twentyFourHour,
+        enableNotifications: true,
+        favoriteReachIds: const [],
+        lastLoginDate: DateTime.utc(2026, 11, 27),
+        createdAt: DateTime.utc(2026, 11, 27),
+        updatedAt: DateTime.utc(2026, 11, 27),
+      );
+      await provider.initialize();
+
+      mockAuthRepo.simulateGuest();
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(provider.currentUserSettings?.enableNotifications, isTrue,
+          reason: 'the settings must actually arrive on the normal path');
+    });
+
+    test('the token refresh survives the race too, for the right user',
+        () async {
+      // The second crash site. It is gated on the user wanting some kind of
+      // notification, so reaching it needs settings AND the stale event in
+      // the same run — which is why a mutation restoring `_currentUser!`
+      // here survived the first three guards.
+      mockSettingsRepo.settings = UserSettings(
+        userId: 'guest-uid',
+        email: '',
+        firstName: '',
+        lastName: '',
+        preferredFlowUnit: FlowUnit.cfs,
+        preferredTimeFormat: TimeFormat.twentyFourHour,
+        enableNotifications: true,
+        favoriteReachIds: const [],
+        lastLoginDate: DateTime.utc(2026, 11, 27),
+        createdAt: DateTime.utc(2026, 11, 27),
+        updatedAt: DateTime.utc(2026, 11, 27),
+      );
+      mockSettingsRepo.duringSync = () async {
+        mockAuthRepo.simulateAuthStateNull();
+        await Future<void>.delayed(Duration.zero);
+      };
+      await provider.initialize();
+
+      mockAuthRepo.simulateGuest();
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(mockFcm.refreshedFor, contains('guest-uid'),
+          reason: 'refreshed for the user the load began for, not whoever '
+              'happens to be current when it returns');
+    });
+
+    test('the device is still touched for the user the load began for',
+        () async {
+      // The crashing line was `touchLastActive(_currentUser!.uid)`, which is
+      // guestGcDaily's only signal that an anonymous account is alive
+      // (ADR 0014 B3). A fix that merely skipped it would quietly make
+      // guests eligible for deletion after 90 days.
+      mockSettingsRepo.duringSync = () async {
+        mockAuthRepo.simulateAuthStateNull();
+        await Future<void>.delayed(Duration.zero);
+      };
+      await provider.initialize();
+
+      mockAuthRepo.simulateGuest();
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(mockAuthRepo.touchLastActiveCalls, greaterThan(0),
+          reason: 'the liveness signal must survive the race, not be skipped');
+    });
   });
 
   group('AuthProvider', () {
