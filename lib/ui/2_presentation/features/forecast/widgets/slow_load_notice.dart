@@ -1,4 +1,6 @@
 import 'dart:async';
+
+import 'package:clock/clock.dart';
 import 'package:flutter/cupertino.dart';
 
 /// Says WHY a load is taking a long time, and only once it actually is.
@@ -71,17 +73,46 @@ class _SlowLoadNoticeState extends State<SlowLoadNotice> {
   /// restarts at zero while their wait continues. Called out because the first
   /// version of this comment claimed the stronger thing.
   ///
-  /// Counted in ticks rather than read off a clock. A tick count is exactly
-  /// what is rendered, so there is no rounding between what the timer knows
-  /// and what the screen says, and a widget test can pin the number.
+  /// **Read off a clock, not counted in ticks — as a precaution, not as a fix
+  /// for anything observed.** Stated that way deliberately, because the
+  /// reason this was changed turned out to be wrong.
+  ///
+  /// The first version incremented a counter once per `Timer.periodic`
+  /// callback. A screenshot run under `flutter drive` showed it reading "5s"
+  /// after 13.2 real seconds, which I took for timer drift in the app: a
+  /// periodic timer schedules its next callback relative to the one that just
+  /// fired, so late callbacks are lost rather than caught up. **That was an
+  /// artefact of the test harness.** Running the same widget in a plain debug
+  /// app on the same simulator, beside a monotonic `Stopwatch`, both read
+  /// **28s and 28s** — the tick count was exactly right.
+  ///
+  /// ⏱ MEASURED 2026-11-27 · n=1 run, 3 samples (6 s / 14 s / 26 s) ·
+  /// `flutter run` on an iPhone 17 simulator, debug, counter photographed
+  /// next to a `Stopwatch` via `simctl io screenshot`. Release mode is not
+  /// available on an iOS simulator, so this is a debug measurement.
+  ///
+  /// The clock version is kept anyway because it costs three lines and cannot
+  /// drift on a device janky enough to delay callbacks, which is a failure
+  /// mode this element in particular must not have. But no such drift has
+  /// been observed, and a future reader should not believe one was.
+  ///
+  /// `package:clock` rather than `DateTime.now` so that pumped time in a
+  /// widget test advances it; `flutter_test` runs the body inside
+  /// `FakeAsync.run`, which installs a fake `clock`. Note that this makes the
+  /// two implementations INDISTINGUISHABLE to the widget tests, since
+  /// `FakeAsync` never delivers a late callback — reverting this to `++`
+  /// keeps the whole suite green, and that is a genuine equivalent mutant
+  /// rather than a gap in the tests.
   int _seconds = 0;
+  late final DateTime _startedAt;
   Timer? _ticker;
 
   @override
   void initState() {
     super.initState();
+    _startedAt = clock.now();
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      setState(() => _seconds++);
+      setState(() => _seconds = clock.now().difference(_startedAt).inSeconds);
     });
   }
 
